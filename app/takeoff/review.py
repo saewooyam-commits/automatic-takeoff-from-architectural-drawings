@@ -4,6 +4,7 @@
   1) 일람표: 인식한 부호(초록 상자)와 치수를 읽은 입면 칸(파란 상자), 인식 결과 라벨
   2) 평면도: 센 부호마다 색 동그라미 + 부호 라벨 (층·배수 표시)
   3) 입면도: 창호도 모양이 일치한 위치(주황 상자) + 부호/점수
+  4) (v27) 금속 확인 자리: 재료분리대·트렌치에서 사람이 볼 자리마다 빨간 동그라미 + 번호(엑셀 '금속_확인자리' 시트의 번호)
 벡터 PDF라 확대해도 선명하다.
 """
 import colorsys
@@ -18,6 +19,8 @@ MIN_LINE_PT = 0.35        # 이보다 짧은 선(해치·무늬 조각)은 페�
 
 
 PAGE_LIMIT_SEC = 40       # 한 장에 이보다 오래 걸리면 그 장만 건너뛴다
+METAL_LIMIT_SEC = 120     # 금속 확인 자리 장: 기존 장을 다 그린 뒤 따로 이 시간 안에서 그린다 (기존 장 구성은 그대로)
+LAST_METAL = {"total": 0, "drawn": 0, "missing": []}      # 금속 자리 표시 결과 (run.py 가 확인사항에 남긴다)
 MAX_SEGS_PAGE = 120000    # 한 장에 그리는 선 수 상한 (넘으면 짧은 선부터 뺀다)
 
 
@@ -170,6 +173,11 @@ def write_review(path, items, plan_counts, final=None, title="", time_limit=300)
     if left:
         notes.append(f"{time_limit // 60}분 제한으로 못 넣은 장 {len(left)}개({', '.join(left[:6])}{' …' if len(left) > 6 else ''})")
     note = (f"검토도면 PDF: {len(tasks)}장 중 {done}장 넣음 — " + "; ".join(notes)) if notes else ""
+    # 4) 금속 확인 자리 (v27): 기존 장과 따로, METAL_LIMIT_SEC 안에서
+    try:
+        _metal_pages(doc, getattr(plan_counts, "metal_spots", None) or [], title)
+    except Exception as ex:
+        LAST_METAL["error"] = str(ex)
     if doc.page_count == 0:
         return None, note or "검토도면에 넣을 도면이 없음"
     if left:
@@ -177,6 +185,54 @@ def write_review(path, items, plan_counts, final=None, title="", time_limit=300)
     else:
         doc.save(path, garbage=3, deflate=True)
     return path, note
+
+
+def _metal_pages(doc, spots, title=""):
+    """금속 확인 자리를 도곽별 한 장씩: 도곽을 그리고 자리마다 동그라미 + 번호 + 짧은 글."""
+    LAST_METAL.update(total=len(spots), drawn=0, missing=[])
+    if not spots:
+        return
+    by = {}
+    for n, sp in enumerate(spots, 1):
+        f = sp.get("_frame")
+        if f is None or getattr(f, "bounds", None) is None:
+            LAST_METAL["missing"].append(n)
+            continue
+        by.setdefault(id(f), (f, []))[1].append((n, sp))
+    t_end = time.time() + METAL_LIMIT_SEC
+    pages = sorted(by.values(), key=lambda v: v[1][0][0])
+    for k, (f, lst) in enumerate(pages):
+        if time.time() > t_end:
+            for _, l2 in pages[k:]:
+                LAST_METAL["missing"] += [n for n, _ in l2]
+            break
+        n0 = doc.page_count
+        _DEADLINE[0] = t_end
+        _PAGE_DEADLINE[0] = time.time() + PAGE_LIMIT_SEC
+        try:
+            ns_ = [n for n, _ in lst]
+            nums = (f"{ns_[0]}~{ns_[-1]}" if ns_ == list(range(ns_[0], ns_[-1] + 1)) and len(ns_) > 1 else ", ".join(str(n) for n in ns_[:12]) + (" …" if len(ns_) > 12 else ""))
+            pg = _Page(doc, f.bounds, f"[금속 확인 자리 {nums}] {title} - {f.title or '(제목 없음)'} (도곽 {f.index}{' ' + f.file if getattr(f, 'file', '') else ''}) - {len(lst)}곳")
+            pg.drawing(f)
+            W = max(f.bounds[2] - f.bounds[0], 1e-9)
+            for n, sp in lst:
+                x, y = sp["_x"], sp["_y"]
+                path = sp.get("_path")
+                if path and len(path) >= 2:
+                    sh = pg.page.new_shape()
+                    sh.draw_polyline([pg.P(a[0], a[1]) for a in path])
+                    sh.finish(color=(0.95, 0.1, 0.1), width=1.0)
+                    sh.commit()
+                col = (0.85, 0.0, 0.0) if "못" in sp.get("판정", "") or "확신" in sp.get("판정", "") else (0.85, 0.2, 0.0)
+                pg.circle(x, y, max(8.0, 600.0 / W * 1600.0 * 0.5), col, f"{n} {sp.get('_label', '')}", fs=9)
+            LAST_METAL["drawn"] += len(lst)
+        except (PageTimeout, ReviewTimeout):
+            while doc.page_count > n0:
+                doc.delete_page(doc.page_count - 1)
+            LAST_METAL["missing"] += [n for n, _ in lst]
+        finally:
+            _DEADLINE[0] = None
+            _PAGE_DEADLINE[0] = None
 
 
 def _page_tasks(doc, items, plan_counts, final, title=""):

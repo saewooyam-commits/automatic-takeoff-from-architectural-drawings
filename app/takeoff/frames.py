@@ -330,12 +330,18 @@ def guess_title(sub):
 
 def _guess_title_kw(sub):
     """도곽 안 제목: 표제란(우측/하단 25%) 안의 도면명 키워드 글자 우선, 없으면 가장 큰 키워드 글자."""
+    t = _guess_title_kw_obj(sub)
+    return t.text if t is not None else ""
+
+
+def _guess_title_kw_obj(sub):
+    """_guess_title_kw 가 고르는 글자 객체 (없으면 None). 고르는 규칙은 _guess_title_kw 와 같다."""
     x0, y0, x1, y1 = sub.bounds
     W, H = x1 - x0, y1 - y0
     kw = [t for t in sub.texts if TITLE_KW.search(t.text) and len(t.text) <= 40
           and not re.search(r"참조|참고|^\s*\d+[.)]|^\s*[※*]|바람|것$|함\.?$", t.text)]      # '2. 문의 개폐방향은 평면도 참조' 같은 주석은 제외
     if not kw:
-        return ""
+        return None
     tb = [t for t in kw if t.cx > x0 + W * 0.75 or t.cy > y0 + H * 0.80]
     pool = tb or kw
     big = max(t.size for t in kw)
@@ -344,9 +350,58 @@ def _guess_title_kw(sub):
         # 가장 큰 도면명 글자가 여럿(한 도곽에 그림이 둘: '지상3층', '지상4층') → 그보다 작은 표제란 글자('지상3, 4층 창호평면도')를 제목으로
         smaller = [t for t in pool if t.size < big * 0.95]
         if smaller:
-            return max(smaller, key=lambda t: (t.size, -len(t.text))).text
+            return max(smaller, key=lambda t: (t.size, -len(t.text)))
     # 표제란 안에서는 '평면도'처럼 짧고 분명한 이름을 선호
-    return max(pool, key=lambda t: (t.size, -len(t.text))).text
+    return max(pool, key=lambda t: (t.size, -len(t.text)))
+
+
+SMALL_SYMBOL_TITLE_FIX = True          # v27 제목 고침을 켜고 끄는 스위치 (전후 대조용)
+SYMBOL_TITLE = re.compile(r"\S{0,8}[단입]면도\s*-?\s*\d{1,2}")
+
+
+def _strip_texts(sheet, sub, out):
+    """도곽 바깥 띠(오른쪽 30%, 위·아래 25%)의 글자 중 다른 도곽 안에 있지 않은 것 (기존 '제목 없는 도곽' 처리와 같은 범위)."""
+    x0, y0, x1, y1 = sub.bounds
+    W, H = x1 - x0, y1 - y0
+    others = [o.bounds for o in out if o is not sub]
+    return [t for t in sheet.texts
+            if ((x1 <= t.cx <= x1 + W * 0.3 and y0 - H * 0.1 <= t.cy <= y1 + H * 0.1) or
+                (x0 - W * 0.1 <= t.cx <= x1 + W * 0.1 and (y1 <= t.cy <= y1 + H * 0.25 or y0 - H * 0.25 <= t.cy <= y0)))
+            and not any(b[0] <= t.cx <= b[2] and b[1] <= t.cy <= b[3] for b in others)]
+
+
+def _outside_title_for_symbol(sheet, sub, out):
+    """sub 의 제목이 (a) _guess_title_kw 가 고른 글자이고 (b) 그 글자 높이가 도곽 안 글자 높이 중앙값보다 작고
+    (c) '주단면도2' 처럼 '…[단입]면도 + 숫자'로 끝나는 짧은 기호 글자이면, 바깥 띠의 표제란 라벨 옆 제목.
+    띠 안 라벨이 여럿이면 모두 같은 제목을 가리킬 때만(하나로 정해질 때만). 아니면 None."""
+    if not sub.title or getattr(sub, "title_outside", False) or _title_from_label(sub):
+        return None
+    k = _guess_title_kw_obj(sub)
+    if k is None or k.text != sub.title:
+        return None
+    s = k.text.strip()
+    if len(s) > 12 or not SYMBOL_TITLE.fullmatch(s):
+        return None
+    hs = sorted(t.size for t in sub.texts if t.size > 0)
+    if not hs or not k.size < statistics.median(hs):
+        return None
+    strip = _strip_texts(sheet, sub, out)
+    labs = [t for t in strip if TITLE_LABEL.search(t.text) and len(t.text) <= 40]
+    if not labs:
+        return None
+    x0, y0, x1, y1 = sub.bounds
+    got = set()
+    for lab in labs:
+        others = [t for t in strip if not TITLE_LABEL.search(t.text) or t is lab]
+        tmp = Sheet(source=sheet.source, index=sub.index, width=x1 - x0, height=y1 - y0, texts=others, segments=[])
+        tmp.bounds = sub.bounds
+        t = _title_from_label(tmp)
+        if t:
+            got.add(t)
+    if len(got) != 1:
+        return None
+    t = next(iter(got))
+    return t if TITLE_KW.search(t) else None
 
 
 def frames_from_titles(sheet):
@@ -460,6 +515,213 @@ def frames_from_title_texts(sheet):
     return uniq
 
 
+XREF_FORM_FRAMES = True          # v37 외부참조 양식 도곽 보충을 켜고 끄는 스위치 (전후 대조용)
+
+
+def _frame_sort_key(th):
+    return lambda r: (round(r[1] / max(th * 100, 1)), r[0])
+
+
+def _xref_form_frames(sheet, det, frames, th):
+    """v37: 본 도면 선으로 잡은 도곽이 2장 이상인데, 같은 도곽 양식이 외부참조로만 놓인 자리가 더 있으면 그 자리를 더한다.
+    (L현장 A-10-001~ 평면도·A-50-001~ 천장평면도: 양식 외부참조 'Form(건축)' 이 6자리에 삽입됐는데 본 도면에 테두리가 있는 것은 2자리뿐)
+    반환: (더할 사각형 목록, 출처 확인 여부, 후보 기록). 조건 — 모두 만족해야 한다:
+      0) sheet.rects 앞부분이 native_rects 와 좌표·순서까지 같다(아니면 보충하지 않음)
+      1) 외부참조로 합쳐 들어온 닫힌 사각형이고 A판 비율·크기 조건을 만족
+      2) 기준 자리: 본 도면 도곽과 제자리(모서리 0.5%)·같은 크기(폭·높이 각 0.5%)로 겹치는 외부참조 사각형이 있다
+      3) 후보는 기준 자리 사각형과 폭·높이가 각 0.5% 안에서 같다
+      4) 출처를 알면(sheet.rect_src): 후보가 기준 자리와 같은 외부참조 이름이고, 후보 안의 표제란 라벨이 후보와 같은 삽입에서 왔다
+         출처를 모르면 같은 크기 + 아무 외부참조 표제란 라벨 (방법 글에 '양식 출처 미확인')
+      5) 이미 잡은 도곽·더하는 도곽과 20% 넘게 겹치지 않는다
+      6) 안에 본 도면 글자가 20개 이상 있다"""
+    log = []
+    nr = getattr(sheet, "native_rects", None)
+    allr = list(getattr(sheet, "rects", []) or [])
+    if nr is None or len(allr) <= len(nr):
+        return [], None, log
+    if [tuple(r) for r in allr[:len(nr)]] != [tuple(r) for r in nr]:
+        log.append("본 도면 사각형 목록이 앞부분과 다름 → 보충 안 함")
+        return [], None, log
+    src = getattr(sheet, "rect_src", None)
+    known = src is not None and len(src) == len(allr)
+
+    def ok(r):
+        w, h = r[2] - r[0], r[3] - r[1]
+        return w > 0 and h > 0 and 1.25 <= max(w, h) / min(w, h) <= 1.65 and min(w, h) >= th * 40
+    # 같은 자리에 다른 외부참조의 같은 크기 사각형이 겹칠 수 있다(L현장: 'x-ref_평면도 원본' 에도 84000×59400 사각형 6개). 출처별로 따로 둔다.
+    xr, seen = [], set()
+    for i in range(len(nr), len(allr)):
+        r = tuple(allr[i])
+        s = src[i] if known else None
+        k = (tuple(round(v, 1) for v in r), s)
+        if not ok(r) or k in seen:
+            continue
+        seen.add(k)
+        xr.append((r, s))
+    if not xr:
+        return [], known, log
+
+    def dsize(a, b):
+        wa, ha, wb, hb = a[2] - a[0], a[3] - a[1], b[2] - b[0], b[3] - b[1]
+        return abs(wa - wb) / wb, abs(ha - hb) / hb
+
+    def same_size(a, b):
+        dw, dh = dsize(a, b)
+        return dw <= 0.005 and dh <= 0.005
+
+    def same_place(a, b):
+        tol = 0.005 * max(b[2] - b[0], b[3] - b[1])
+        return all(abs(a[i] - b[i]) <= tol for i in range(4))
+    labs = [t for t in sheet.texts if getattr(t, "xref", False) and TITLE_LABEL.search(t.text) and len(t.text) <= 40]
+
+    def own_label(q, s):
+        """q 안에 표제란 라벨이 있고, 출처를 알면 그 라벨이 q 와 같은 삽입에서 왔는가"""
+        inside = [t for t in labs if q[0] <= t.cx <= q[2] and q[1] <= t.cy <= q[3]]
+        if known:
+            return any(getattr(t, "xref_src", None) == s for t in inside)
+        return bool(inside)
+    # 기준 자리: 본 도면 도곽과 제자리·같은 크기이고, 그 안의 표제란 라벨이 같은 삽입에서 온 외부참조 사각형 (= 도곽 양식)
+    anchors = [(q, s) for q, s in xr if any(same_place(q, f) and same_size(q, f) for f in frames) and own_label(q, s)]
+    if not anchors:
+        return [], known, log
+    names = {s[0] for _, s in anchors if s}
+    log.append({"anchors": [(tuple(round(v, 1) for v in q), s) for q, s in anchors]})
+    add = []
+    for q, s in sorted(xr, key=lambda x: (x[0][1], x[0][0])):
+        if any(q == a for a, _ in anchors):
+            continue
+        dw, dh = min((dsize(q, a) for a, _ in anchors), key=lambda d: max(d))
+        ov = max([max(_covered_by(q, f), _covered_by(f, q)) for f in list(frames) + add] or [0.0])
+        nt = _text_count(det, q)
+        lab_ok = own_label(q, s)
+        src_ok = (s is not None and s[0] in names) if known else True
+        why = []
+        if not (dw <= 0.005 and dh <= 0.005):
+            why.append("크기 다름")
+        if not src_ok:
+            why.append("다른 외부참조")
+        if ov > 0.2:
+            why.append("겹침")
+        if not lab_ok:
+            why.append("표제란 라벨 없음")
+        if nt < 20:
+            why.append("본 도면 글자 부족")
+        log.append({"rect": tuple(round(v, 1) for v in q), "src": s, "dw": round(dw, 5), "dh": round(dh, 5),
+                    "overlap": round(ov, 3), "native_texts": nt, "label": lab_ok, "added": not why, "why": why})
+        if not why:
+            add.append(q)
+    return add, known, log
+
+
+XREF_FORM_ONLY = True            # v38 본 도면에서 도곽을 하나도 못 잡은 파일에서 양식 외부참조 테두리로 도곽 잡기 (전후 대조용 스위치)
+
+
+def _sides_ok(r, segs, tol, need=0.9):
+    """r 의 네 변이 segs 로 실제로 그려졌는가: 변마다 그 변 위(tol 안)에 놓인 선을 변 범위로 잘라 더한 길이가 need 이상."""
+    x0, y0, x1, y1 = r
+
+    def cover(fixed, lo, hi, horiz):
+        iv = []
+        for a0, b0, a1, b1 in segs:
+            if horiz:
+                if abs(b0 - fixed) <= tol and abs(b1 - fixed) <= tol:
+                    p, q = sorted((a0, a1))
+                else:
+                    continue
+            else:
+                if abs(a0 - fixed) <= tol and abs(a1 - fixed) <= tol:
+                    p, q = sorted((b0, b1))
+                else:
+                    continue
+            p, q = max(p, lo), min(q, hi)          # 변 범위 밖으로 삐져나간 부분은 세지 않는다
+            if q > p:
+                iv.append((p, q))
+        iv.sort()
+        tot, cur = 0.0, lo
+        for p, q in iv:
+            p = max(p, cur)
+            if q > p:
+                tot += q - p
+                cur = q
+        return tot >= need * (hi - lo)
+    return cover(y0, x0, x1, True) and cover(y1, x0, x1, True) and cover(x0, y0, y1, False) and cover(x1, y0, y1, False)
+
+
+def _xref_form_only_frames(sheet, det, frames, th):
+    """v38: 본 도면에서 도곽을 하나도 못 잡은 파일(O현장 A-202 평면도, L현장 입면도·단면도)에서, 테두리·표제란이 양식 외부참조에만 있으면 그 테두리로 도곽을 잡는다.
+    양식 = 표제란 라벨(도면명/DRAWING TITLE) 글자가 그 삽입 자신에서 나온 외부참조 삽입. 배경 외부참조(X-PLAN-*, x-ref_평면도 원본)는
+    자기 테두리가 있어도 표제란 라벨이 없으므로 후보가 되지 않는다.
+    삽입마다 테두리 = (가) 그 삽입에서 온 닫힌 사각형, 또는 (나) 그 삽입의 선만으로 네 변이 모두 확인되는 사각형(변마다 90% 이상, 변 밖으로 삐진 선은 빼고 잼)
+    중 A판 비율이고 그 삽입의 라벨을 품은 가장 큰 것. 세로선 없이 가로선 한 쌍만 있는 후보는 쓰지 않는다.
+    더하는 조건: 같은 이름의 양식 삽입이 여럿이면 테두리 크기가 모두 같아야 함(0.5%), 안에 본 도면 글자 20개 이상, 서로 20% 넘게 겹치지 않음.
+    반환: (더할 사각형, 양식 이름들, 기록, 출처 기록 있음 여부)"""
+    log = []
+    rsrc = getattr(sheet, "rect_src", None)
+    ssrc = getattr(sheet, "seg_src", None)
+    if rsrc is None or ssrc is None or len(rsrc) != len(sheet.rects):
+        return [], set(), ["출처 기록 없음"], False
+
+    def ok(r):
+        w, h = r[2] - r[0], r[3] - r[1]
+        return w > 0 and h > 0 and 1.25 <= max(w, h) / min(w, h) <= 1.65 and min(w, h) >= th * 40
+    labs = {}
+    for t in sheet.texts:
+        s = getattr(t, "xref_src", None)
+        if s and TITLE_LABEL.search(t.text) and len(t.text) <= 40:
+            labs.setdefault(s, []).append(t)
+    border, kind = {}, {}
+    tol = max(th * 0.5, 1.0)
+    for s, ls in labs.items():
+        cands = [(tuple(r), "닫힌 사각형") for r, q in zip(sheet.rects, rsrc) if q == s and ok(r)]
+        segs = [g for a, b, q in ssrc if q == s for g in sheet.segments[a:b]]
+        n_weak = n_side = 0
+        if segs:
+            tmp = Sheet(source=sheet.source, index=0, width=sheet.width, height=sheet.height, texts=list(ls), segments=segs)
+            tmp.bounds = sheet.bounds
+            lr = _rects_from_lines(tmp, th)
+            weak = getattr(tmp, "_weak_rects", set())
+            for r in lr:
+                r = tuple(r)
+                if not ok(r):
+                    continue
+                if r in weak:
+                    n_weak += 1
+                    continue
+                if not _sides_ok(r, segs, tol):
+                    n_side += 1
+                    continue
+                cands.append((r, "네 변 확인"))
+        cands = [(r, k) for r, k in cands if any(r[0] <= t.cx <= r[2] and r[1] <= t.cy <= r[3] for t in ls)]
+        if cands:
+            r, k = max(cands, key=lambda c: _area(c[0]))
+            border[s], kind[s] = r, k
+        else:
+            log.append({"insert": s, "why": "라벨을 품은 A판 테두리 없음", "세로선 없는 후보": n_weak, "네 변 미확인 후보": n_side})
+    byname = {}
+    for s, r in border.items():
+        byname.setdefault(s[0], []).append((s, r))
+    add, names = [], set()
+    for nm, lst in byname.items():
+        w0, h0 = lst[0][1][2] - lst[0][1][0], lst[0][1][3] - lst[0][1][1]
+        if any(abs((r[2] - r[0]) - w0) > 0.005 * w0 or abs((r[3] - r[1]) - h0) > 0.005 * h0 for _, r in lst):
+            log.append({"name": nm, "why": "삽입마다 테두리 크기가 다름", "sizes": [(round(r[2] - r[0]), round(r[3] - r[1])) for _, r in lst]})
+            continue
+        for s, r in sorted(lst, key=lambda x: (x[1][1], x[1][0])):
+            nt = _text_count(det, r)
+            ov = max([max(_covered_by(r, f), _covered_by(f, r)) for f in list(frames) + add] or [0.0])
+            why = []
+            if nt < 20:
+                why.append("본 도면 글자 부족")
+            if ov > 0.2:
+                why.append("겹침")
+            log.append({"insert": s, "rect": tuple(round(v, 1) for v in r), "border": kind[s], "native_texts": nt,
+                        "overlap": round(ov, 3), "added": not why, "why": why})
+            if not why:
+                add.append(r)
+                names.add(nm)
+    return add, names, log, True
+
+
 class FrameList(list):
     """도곽 목록 (+ method: 도곽을 어떻게 나눴는지)"""
     method = ""
@@ -478,6 +740,23 @@ def split_frames(sheet):
         det.dims = getattr(sheet, "dims", [])
     frames = find_frames(det)
     sheet.frame_method = getattr(det, "frame_method", "") if det is not sheet else getattr(sheet, "frame_method", "")
+    # v37: 본 도면 도곽이 2장 이상이고, 같은 크기의 양식 외부참조가 다른 자리에도 놓여 있으면 그 자리도 도곽으로 더한다(_xref_form_frames).
+    # 1장일 때는 아래의 제목 글자 추정이 먼저 돌도록 손대지 않는다.
+    if XREF_FORM_FRAMES and det is not sheet and len(frames) >= 2:
+        try:
+            hs_ = sorted(t.size for t in det.texts if t.size > 0)
+            th_ = hs_[len(hs_) // 2] if hs_ else 1
+            add_, known_, log_ = _xref_form_frames(sheet, det, frames, th_)
+            sheet.xref_form_log = log_
+            if add_:
+                frames = sorted(list(frames) + add_, key=_frame_sort_key(th_))
+                note_ = f"본 도면 도곽 {len(frames) - len(add_)}장 + 같은 양식 외부참조 도곽 {len(add_)}장을 더함" + \
+                        ("" if known_ else " (양식 출처 미확인)")
+                sheet.frame_method = (sheet.frame_method + " / " if sheet.frame_method else "") + note_
+                sheet.xref_form_frames = [tuple(r) for r in add_]
+        except Exception as ex:
+            sheet.frame_method = (sheet.frame_method + " / " if sheet.frame_method else "") + \
+                f"외부참조 양식 도곽 보충 실패(확인 필요): {type(ex).__name__}"
     one_big = len(frames) == 1 and _text_count(det, frames[0]) >= 0.6 * max(len(det.texts), 1)
     if len(frames) <= 1 and not one_big:        # 도곽 하나가 글자 대부분을 품고 있으면 그게 진짜 도곽(한 장에 그림 여럿) → 그대로 둔다
         alt = frames_from_titles(det)
@@ -489,6 +768,23 @@ def split_frames(sheet):
             if len(alt) > len(frames):
                 frames = alt
                 sheet.frame_method = "도곽 선·표제란이 없어(외부참조?) 도면명 글자 간격으로 도곽 추정"
+    # v38: 그래도 도곽이 0장이면, 표제란 라벨을 가진 양식 외부참조 삽입의 테두리로 도곽을 잡는다(_xref_form_only_frames).
+    # 1장 이상 잡힌 파일은 건드리지 않는다.
+    if XREF_FORM_ONLY and det is not sheet and not frames:
+        try:
+            hs_ = sorted(t.size for t in det.texts if t.size > 0)
+            th_ = hs_[len(hs_) // 2] if hs_ else 1
+            add_, names_, log_, known_ = _xref_form_only_frames(sheet, det, frames, th_)
+            sheet.xref_form_only_log = log_
+            if not known_:
+                sheet.frame_method = (sheet.frame_method + " / " if sheet.frame_method else "") +                     "도곽 0장: 외부참조 출처 기록 없음(양식 도곽 찾기 못 함, 확인 필요)"
+            elif add_:
+                frames = sorted(add_, key=_frame_sort_key(th_))
+                note_ = f"도곽 테두리가 본 도면에 없어 양식 외부참조({', '.join(sorted(names_))}) 테두리로 도곽 {len(add_)}장을 잡음"
+                sheet.frame_method = (sheet.frame_method + " / " if sheet.frame_method else "") + note_
+                sheet.xref_form_only_frames = [tuple(r) for r in add_]
+        except Exception as ex:
+            sheet.frame_method = (sheet.frame_method + " / " if sheet.frame_method else "") +                 f"양식 외부참조 도곽 찾기 실패(확인 필요): {type(ex).__name__}"
     xs = sorted(range(len(sheet.texts)), key=lambda i: sheet.texts[i].cx)
     xk = [sheet.texts[i].cx for i in xs]
     seg = sorted(sheet.segments, key=lambda s: min(s[0], s[2]))
@@ -535,6 +831,18 @@ def split_frames(sheet):
             t = _title_from_label(tmp)
             if t:
                 sub.title = t
+                sub.title_outside = True
+    # v27: 도곽 안 키워드 글자로 정한 제목이 칸 안의 단면 표시 기호 글자('주단면도2', 높이가 도곽 글자 중앙값보다 작음)이면
+    # 바깥 띠(표제란)에서 제목을 찾아, 하나로 정해질 때만 바꾼다 (R현장확대평면도 '-1' 도곽). 다른 경우는 그대로 둔다.
+    if SMALL_SYMBOL_TITLE_FIX:
+        for sub in out:
+            try:
+                nt = _outside_title_for_symbol(sheet, sub, out)
+            except Exception:
+                nt = None
+            if nt:
+                sub.title_symbol_text = sub.title
+                sub.title = nt
                 sub.title_outside = True
     out = FrameList(out)
     out.method = getattr(sheet, "frame_method", "")

@@ -116,6 +116,7 @@ def run_dxf(path, log=print):
     from . import schedule2 as _s2
     _s2.SINGLE_TYPES.clear()
     _s2.STACKED.clear()
+    bad = []
     if os.path.isdir(path):
         frames, methods = [], []
         files = sorted(f for f in os.listdir(path) if f.lower().endswith(".dxf") and "._eof" not in f and not f.startswith("_"))
@@ -379,8 +380,11 @@ def run_dxf(path, log=print):
             if getattr(x[0], "mtime", None) is None:          # 소제목으로 나눈 조각은 원래 도곽의 파일 정보를 물려받는다
                 x[0].mtime, x[0].src_name = _finfo.get(getattr(x[0], "file", ""), (None, getattr(x[0], "file", "")))
     old_plan_files = {}
+    no_mtime = []
     for fl, lst in list(by_floor.items()):
         mts = [getattr(x[0], "mtime", None) for x in lst]
+        if len(lst) >= 2 and any(m is None for m in mts) and len({getattr(x[0], "file", "") for x in lst}) >= 2:
+            no_mtime.append((fl, sorted({getattr(x[0], "src_name", getattr(x[0], "file", "")) or "?" for x in lst})))
         if len(lst) < 2 or any(m is None for m in mts) or max(mts) - min(mts) < 86400:
             continue
         newest = max(mts)
@@ -395,9 +399,22 @@ def run_dxf(path, log=print):
                               key=lambda a: -a[1])[:3]
         diag.append("개정본 중복(창호평면도): " + ", ".join(f"'{n}'({_dt.date.fromtimestamp(m)}) {len(fs)}개 층" for (n, m), fs in sorted(old_plan_files.items()))
                     + " 은 같은 층의 더 새 파일(" + ", ".join(f"'{n}'({_dt.date.fromtimestamp(m)})" for n, m in newest_names) + " 등)이 있어 쓰지 않음 → 어느 쪽이 최종본인지 확인")
+    if no_mtime:
+        diag.append("수정일을 못 읽어 개정본을 가리지 못함(창호평면도): " + "; ".join(
+            f"{'/'.join(fl)} ← " + ", ".join(f"'{n}'" for n in names[:3]) + (" …" if len(names) > 3 else "") for fl, names in no_mtime[:8])
+            + (" …" if len(no_mtime) > 8 else "") + " → 부호 수·파일 이름 순으로 골랐음, 어느 쪽이 최종본인지 확인")
+
+    def _plan_order(x):
+        # 같은 층 후보 순서: 부호 수(많은 쪽) → 수정일(최신) → 원본 파일 이름 → 도곽 위치. 동점일 때 입력 순서에 좌우되지 않게 (v26)
+        # 도곽 위치는 도곽 번호(파일 안에서 줄→왼쪽부터 매긴 읽는 순서)로, 같으면(소제목으로 나눈 조각) 좌표로 본다
+        f_ = x[0]
+        b_ = getattr(f_, "bounds", None) or (0, 0, 0, 0)
+        return (-sum(x[1].values()), -(getattr(f_, "mtime", None) or 0),
+                str(getattr(f_, "src_name", None) or getattr(f_, "file", "") or ""),
+                getattr(f_, "index", 0) or 0, round(b_[1]), round(b_[0]))
     best = {}
     for fl, lst in by_floor.items():
-        lst.sort(key=lambda x: -sum(x[1].values()))
+        lst.sort(key=_plan_order)
         best[fl] = lst[0]
         for k, (f, c, tg) in enumerate(lst[1:], 2):
             c0 = best[fl][1]
@@ -417,6 +434,7 @@ def run_dxf(path, log=print):
                         f"{'/'.join(fl2)} 로 따로 집계 (다른 층의 제목 오기이거나 한 층을 나눠 그린 도면: 층 이름 확인 필요)")
     overlays = _split_typical(best, kinds["schedule"], diag)
     plan_counts = PlanCounts()
+    plan_counts.unread_files = list(bad)          # 폴더 입력에서 읽지 못한 DXF (run.py 가 확인사항 맨 위에 올린다)
     plan_counts.dup_codes = plan_counts_dups
     plan_counts.floor_rule = {}       # 부호 → 층별 적용 근거 글
     # 검산용 두 번째 집계: 층 이름으로 고르는 과정(같은 층 도면 중 하나만 쓰기)을 거치지 않고,
@@ -424,7 +442,7 @@ def run_dxf(path, log=print):
     alt = Counter()
     for fl, lst in by_floor.items():
         seen_t = {}
-        for f_, c_, _tg in lst:
+        for f_, c_, _tg in sorted(lst, key=_plan_order):          # 동률이면 정해진 순서의 앞 도곽 (입력 순서 무관)
             tkey = re.sub(r"\s", "", f_.title or "")
             if tkey not in seen_t or sum(c_.values()) > sum(seen_t[tkey].values()):
                 seen_t[tkey] = c_

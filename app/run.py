@@ -97,7 +97,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 RULES_PATH = os.path.join(HERE, "rules.json")
 
 
-VERSION = "v25 (2026-11-25)"
+VERSION = "v40 (2026-12-01)"
 REVIEW_LIMIT_SEC = 300
 CONVERT_WARNINGS = []      # 변환 결과가 잘린 것으로 보이는 파일 (진단·신뢰도에 올린다)
 SKIPPED_FILES = []         # 이름 규칙(구조·설비 등)으로 뺀 파일
@@ -134,14 +134,104 @@ def dxf_health(path):
         return False, f"검사 실패: {ex}"
 
 
+def _pid_alive(pid):
+    """그 번호의 프로그램이 아직 돌고 있는가 (Windows 는 OpenProcess, 그 밖은 kill 0)."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        try:
+            import ctypes
+            k = ctypes.windll.kernel32
+            h = k.OpenProcess(0x1000, False, pid)          # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return k.GetLastError() == 5               # 접근 거부 = 있기는 하다
+            code = ctypes.c_ulong()
+            ok = k.GetExitCodeProcess(h, ctypes.byref(code))
+            k.CloseHandle(h)
+            return bool(ok) and code.value == 259          # STILL_ACTIVE
+        except Exception:
+            return True                                     # 모르면 살아 있다고 보고 남의 폴더를 지우지 않는다
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+_CACHE_LOCKS = []          # 이 실행이 잡은 잠금 파일 (끝날 때 푼다)
+_CACHE_TEMP_DIRS = []      # 다른 실행과 겹쳐 따로 만든 캐시 폴더 (끝날 때 지운다)
+CACHE_NOTES = []           # 로그에 남길 캐시 폴더 안내
+
+
+def _release_cache_locks():
+    import shutil
+    for lk in _CACHE_LOCKS:
+        try:
+            with open(lk, "r", encoding="ascii") as fp:
+                owner = fp.read().strip()
+            if owner == str(os.getpid()):          # 파일을 닫은 뒤에 지운다 (Windows 는 열린 파일을 못 지움)
+                os.remove(lk)
+        except OSError:
+            pass
+    for d in _CACHE_TEMP_DIRS:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _take_lock(lk):
+    """잠금 파일을 만든다(이미 있으면 실패). 주인이 죽은 잠금은 지우고 한 번 더 시도. 성공하면 True."""
+    for _ in range(2):
+        try:
+            fd = os.open(lk, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            with os.fdopen(fd, "w", encoding="ascii") as fp:
+                fp.write(str(os.getpid()))
+            return True
+        except FileExistsError:
+            try:
+                with open(lk, "r", encoding="ascii") as fp:
+                    owner = fp.read().strip()
+            except OSError:
+                owner = ""
+            if owner and _pid_alive(owner):
+                return False
+            try:
+                os.remove(lk)                               # 끝나지 않고 죽은 실행이 남긴 잠금
+            except OSError:
+                return False
+        except OSError:
+            return False
+    return False
+
+
 def cache_dir_for(src):
-    """변환 캐시 폴더: 이름이 같은 다른 현장과 섞이지 않게 전체 경로 해시를 붙이고, 실행할 때마다 비운다."""
+    """변환 캐시 폴더: 이름이 같은 다른 현장과 섞이지 않게 전체 경로 해시를 붙이고, 실행할 때마다 비운다.
+    v26: 같은 현장을 동시에 두 번 돌리면 나중 실행이 앞 실행의 폴더를 지워 도면 일부를 못 읽던 문제
+    → 폴더 옆 잠금 파일(<폴더>.lock, 실행 번호)을 잡고, 살아 있는 다른 실행이 쓰는 중이면 지우지 않고
+    별도 폴더(<폴더>_<실행 번호>)를 써서 끝날 때 지운다. 단독 실행은 예전과 같은 폴더·같은 동작."""
+    import atexit
     import hashlib
     import shutil
     ab = os.path.abspath(src)
     tag = hashlib.md5(ab.encode("utf-8")).hexdigest()[:8]
     name = os.path.splitext(os.path.basename(os.path.normpath(ab)))[0] if os.path.isfile(ab) else os.path.basename(os.path.normpath(ab))
-    d = os.path.join(os.getcwd(), "dxf_cache", f"{name}_{tag}")
+    base = os.path.join(os.getcwd(), "dxf_cache")
+    os.makedirs(base, exist_ok=True)
+    d = os.path.join(base, f"{name}_{tag}")
+    if not _CACHE_LOCKS and not _CACHE_TEMP_DIRS:
+        atexit.register(_release_cache_locks)
+    lk = d + ".lock"
+    if lk in _CACHE_LOCKS or _take_lock(lk):
+        if lk not in _CACHE_LOCKS:
+            _CACHE_LOCKS.append(lk)
+    else:
+        d = f"{d}_{os.getpid()}"
+        _CACHE_TEMP_DIRS.append(d)
+        CACHE_NOTES.append(f"같은 도면을 다른 실행이 쓰고 있어 따로 변환 폴더를 씀: {os.path.basename(d)} (끝나면 지움)")
     if os.path.isdir(d):
         shutil.rmtree(d, ignore_errors=True)
     os.makedirs(d, exist_ok=True)
@@ -186,7 +276,10 @@ def convert_xref_cached(src, out_dir):
         res = convert_dwg(src, out_dir)
         try:
             if res and dxf_health(res)[0]:
-                shutil.copyfile(res, kept)
+                # 다른 실행이 같은 보관 파일을 읽는 중일 수 있으므로 임시 이름으로 쓴 뒤 한 번에 바꾼다 (v26)
+                tmp = kept + f".{os.getpid()}.tmp"
+                shutil.copyfile(res, tmp)
+                os.replace(tmp, kept)
         except OSError:
             pass
         return res
@@ -397,6 +490,18 @@ def self_checks(items, plan_counts, fq):
     diff = sorted(c for c, v in fq.items() if v[2] is not None and v[3] is not None and v[2] != v[3])
     if diff:
         out.append(f"일람표 수량과 평면도 집계가 다른 부호 {len(diff)}개: " + ", ".join(diff[:12]) + (" …" if len(diff) > 12 else "") + " → 교차검증 시트")
+    # v35 HEAD_QTY_TABLE: 일람표 머리 층별 수량표(비교 전용)와 평면도 태그 수가 다른 부호 (채택 수량은 평면도 기준 그대로)
+    from takeoff.report import head_mismatch, HEAD_CMP
+    if HEAD_CMP:
+        used = set(getattr(plan_counts, "used_floors", []) or [])
+        hd = sorted(it.code for it in items if head_mismatch(it, plan_counts.get(it.code, {}), used))
+        if hd:
+            out.append(f"일람표 머리 층별 수량표와 평면도 태그 수가 다른 부호 {len(hd)}개: " + ", ".join(hd[:12]) + (" …" if len(hd) > 12 else "")
+                       + " → 교차검증 시트 (수량은 평면도에서 센 값)")
+        iss = sorted(it.code for it in items if getattr(it, "head_qty_issue", None))
+        if iss:
+            out.append(f"일람표 층별 수량표를 어느 부호 것인지 또는 값을 확실히 읽지 못한 부호 {len(iss)}개: " + ", ".join(iss[:12])
+                       + (" …" if len(iss) > 12 else "") + " → 교차검증 시트 메모")
     only_plan = sorted(it.code for it in items if it.sheet == "(평면도에만)")
     if only_plan:
         out.append(f"평면도에는 있는데 일람표에 없는 부호 {len(only_plan)}개: " + ", ".join(only_plan[:12]) + (" …" if len(only_plan) > 12 else ""))
@@ -435,6 +540,8 @@ def run_cad(path, estimate=None, out=None, log=print):
         log("DWG → DXF 변환 중...")
         path = convert_dwg(path, cache_dir_for(path))
     stage("분석")
+    for w in CACHE_NOTES:
+        log(w)
     for w in CONVERT_WARNINGS:
         log("  !! " + w)
     from takeoff.derived import compute, load_rules
@@ -530,8 +637,34 @@ def run_cad(path, estimate=None, out=None, log=print):
         checks += self_checks(items, plan_counts, fq)
     except Exception as ex:
         log(f"자체 검사 실패: {ex}")
+    # 폴더 입력에서 읽지 못한 DXF: 도곽이 통째로 빠져도 나머지 숫자는 그럴듯하므로 맨 위에 올린다 (v26)
+    unread = list(getattr(plan_counts, "unread_files", None) or [])
+    if unread:
+        checks.insert(0, f"읽지 못한 도면 파일 {len(unread)}개 → 결과가 빠졌을 수 있음: " + ", ".join(unread[:6]) + (" …" if len(unread) > 6 else ""))
+    # v38: 파일은 읽었는데 최종 도곽이 0장인 파일은 산출에서 통째로 빠진다 → 이름·글자 수로 거르지 않고 모두 알린다 (읽지 못한 파일과 겹치지 않게)
+    try:
+        if os.path.isdir(path):
+            got_ = {getattr(f, "file", "") for f in frames}
+            all_ = sorted(f for f in os.listdir(path) if f.lower().endswith(".dxf") and "._eof" not in f and not f.startswith("_"))
+            zero_ = [f for f in all_ if f not in got_ and f not in set(unread)]
+            plan_counts.zero_frame_files = zero_
+            if zero_:
+                names_ = [os.path.splitext(f)[0] for f in zero_]
+                checks.insert(1 if unread else 0, f"도곽을 찾지 못해 산출에서 빠진 도면 파일 {len(zero_)}개 ({', '.join(names_)}) → 그 파일의 글·부호·선은 결과에 없음, 도면을 확인")
+                log(f"도곽을 찾지 못해 산출에서 빠진 도면 파일 {len(zero_)}개: " + ", ".join(names_))
+    except Exception as ex:
+        log(f"도곽 0장 파일 검사 실패: {ex}")
     meta["_checks"] = checks
-    derived = compute(items, fq, rules)
+    # 철물 2차: 하드웨어 SET 양식(Q현장식·R현장식)을 문 줄 단위로 읽는다. 그 표에 나온 문의 철물은 파생물량(창호일람표 글)에서 빼고 금속물량 '철물' 줄로 낸다
+    hw_res = None
+    try:
+        from takeoff.metal import floor_metal as _fm_hw
+        hw_res = _fm_hw.hardware_set_read(frames, plan_counts)
+    except Exception as ex:
+        log(f"철물(하드웨어 SET) 읽기 실패: {ex}")
+        checks.append(f"[금속] 철물(하드웨어 SET) 읽기 실패: {str(ex).splitlines()[0] if str(ex) else type(ex).__name__}")
+    meta["_hw_set"] = hw_res
+    derived = compute(items, fq, rules, hw_set=hw_res)
     metal = None
     try:
         from takeoff.metal.takeoff_metal import window_metal, summary_rows
@@ -541,6 +674,14 @@ def run_cad(path, estimate=None, out=None, log=print):
         n_fl = len(getattr(plan_counts, "all_floors", []) or []) or None
         st = stair_handrail_dxf(frames, rules, n_floors=n_fl)
         plan_counts.stair_rows = st                    # 검토도면에 계단 단면 페이지를 넣기 위해
+        # 금속 ⑤ 근거(2026-11-30): 계단 핸드레일 줄의 근거 칸에 그 단면의 난간 원문과 계단판별 난간 레이어 선 검사를 붙인다.
+        # 계단의 채택·측수·길이·합계는 바꾸지 않는다(근거 칸 글만 늘어남).
+        try:
+            from takeoff.metal import evidence as _ev_st
+            _lc = _ev_st.stair_layer_check(st, frames)
+            _ev_st.stair_rail_notes(st, frames, layer=_lc)
+        except Exception as ex:
+            log(f"계단 핸드레일 근거(난간 원문·레이어 선) 붙이기 실패: {ex}")
         got = [r for r in st if r["수량"] is not None]
         if got:
             log(f"금속: 계단 핸드레일 {len(got)}개 계단, 합계 {sum(r['수량'] for r in got):.1f}m — " +
@@ -576,14 +717,93 @@ def run_cad(path, estimate=None, out=None, log=print):
                 checks.append(f"[금속] {_nm} 산출 실패: {str(ex).splitlines()[0] if str(ex) else type(ex).__name__}")
         if floor_rows:
             q_ = [r for r in floor_rows if r.get("수량") is not None]
-            log(f"금속: 트렌치·재료분리대 {len(floor_rows)}줄" + (" — " + ", ".join(f"{r['항목']} {r['수량']}m" for r in q_[:4]) + (" …" if len(q_) > 4 else "") if q_ else " (길이를 낸 줄 없음)")
+            log(f"금속: 트렌치·재료분리대·집수정 {len(floor_rows)}줄" + (" — " + ", ".join(f"{r['항목']} {r['수량']:g}{r.get('단위') or ''}" for r in q_[:4]) + (" …" if len(q_) > 4 else "") if q_ else " (수량을 낸 줄 없음)")
                 + (f", 확인 필요 {len(floor_chk)}줄" if floor_chk else "") + "  (근거는 엑셀 금속물량 시트)")
         if floor_chk:
             checks.append(f"[금속] 트렌치·재료분리대에서 사람이 확인할 줄 {len(floor_chk)}개 — " + ", ".join(r["항목"] for r in floor_chk[:5])
                           + (" …" if len(floor_chk) > 5 else "") + " (금속물량 시트 근거 칸)")
+        # v27: 사람이 볼 금속 자리 (엑셀 '금속_확인자리' 시트 + 검토도면 PDF 금속 장)
+        try:
+            spots_ = list(_fm.LAST_SPOTS.get("재료분리대", [])) + list(_fm.LAST_SPOTS.get("트렌치", []))
+        except Exception:
+            spots_ = []
+        meta["_metal_spots"] = spots_
+        plan_counts.metal_spots = spots_
+        if spots_:
+            n_door = sum(1 for d in spots_ if d.get("구분", "").startswith("재료분리대 문 확정(길이 미산출)"))
+            n_mat = sum(1 for d in spots_ if "문 확정(" in d.get("구분", "") and not d.get("구분", "").startswith("재료분리대"))
+            n_tr = sum(1 for d in spots_ if d.get("구분", "").startswith("트렌치 후보"))
+            n_ok = sum(1 for d in spots_ if d.get("구분", "").startswith("재료분리대 문 확정(길이 산출)"))       # v30: 산식만 보여 주는 자리
+            n_ok_chk = sum(1 for d in spots_ if d.get("구분", "").startswith("재료분리대 문 확정(길이 산출, 확인 필요)"))
+            n_sump = sum(1 for d in spots_ if d.get("구분", "").startswith("집수정"))          # 집수정 자리는 따로 센다
+            checks.append(f"[금속] 길이를 못 낸 재료분리대 문 {n_door}곳·트렌치 후보 {n_tr}곳"
+                          + (f"·길이를 냈지만 확인할 재료분리대 문 {n_ok_chk}곳(힌지 없음·못 가림 등)" if n_ok_chk else "")
+                          + (f"·집수정 확인 자리 {n_sump}곳" if n_sump else "")
+                          + " → 금속_확인자리 시트와 검토도면"
+                          + (f" (금속이 아닌 재질(화강석 등) 재료분리대 문 {n_mat}곳 따로" if n_mat else " (")
+                          + f"{', ' if n_mat else ''}그 밖의 확인 자리 {len(spots_) - n_door - n_mat - n_tr - n_ok - n_ok_chk - n_sump}곳: 문 확신 못 함·못 찾음·방화문 표시 등"
+                          + (f"; 길이를 낸 재료분리대 문 {n_ok}곳은 산식만 표시" if n_ok else "") + ")")
         metal = summary_rows([], [], wm + st + inv + floor_rows, est or [])
+        # 철물 2차: 하드웨어 SET 줄(견적과 짝짓지 않음, 수량 None = 확인 필요·후보·못 읽음)
+        hw_rows = _fm.hardware_set_rows(hw_res) if hw_res else []
+        if hw_rows:
+            metal += [(r["구분"], r["항목"], r["규격"], r["단위"], r["수량"], "", None, r["근거"]) for r in hw_rows]
+            n_c = sum(1 for r in hw_rows if r["수량"] is not None)
+            n_door = {}
+            for r in hw_res["rows"]:
+                k_ = "확정" if str(r.get("status", "")).startswith("확정") else ("후보" if "후보" in str(r.get("status", "")) else r.get("status") or "?")
+                n_door[k_] = n_door.get(k_, 0) + 1
+            log(f"금속: 철물(하드웨어 SET, {hw_res['kind']}) 확정 {n_c}줄, 확인 필요·후보·못 읽음 {len(hw_rows) - n_c}줄 / 문 줄 "
+                + ", ".join(f"{k} {v}" for k, v in n_door.items()) + "  (근거는 엑셀 금속물량·철물_문줄 시트)")
+            if len(hw_rows) - n_c:
+                checks.append(f"[금속] 철물(하드웨어 SET)에서 수량을 비운 줄 {len(hw_rows) - n_c}개(평면도와 문 수가 다름·SET 여럿·기준층 배수 후보·못 읽은 칸) "
+                              "→ 금속물량 시트 '철물' 줄과 철물_문줄 시트")
     except Exception as ex:
         log(f"금속 산출 실패: {ex}")
+    # 금속 ③ 방충망 1단계: 도면에 적힌 근거만 찾는다(수량 없음, 세는 방법은 사용자 답 대기). 새 시트 방충망_근거·방충망_부호별과
+    # 금속물량 '방충망' 한 줄. 확인사항·정보 시트에는 올리지 않는다(기존 시트 그대로).
+    try:
+        from takeoff.metal.screen import screen_evidence
+        scr = screen_evidence(frames, items, kinds, plan_counts, skipped_files=SKIPPED_FILES)
+        meta["_screen"] = scr
+        if metal is not None:
+            metal.append(scr["metal_row"])
+        c_ = scr["counts"]
+        log(f"금속: 방충망 근거 {scr['n_evidence']}곳" + (" — " + ", ".join(f"{k} {v}" for k, v in scr["by_kind"].items()) if scr["by_kind"] else " (읽은 도면 범위에서 방충망 표기 미발견)")
+            + (f" / 부호별 칸: 표기 있음 {c_['있음']}, 글 없음 {c_['없음']}, 판독 불가 {c_['불가']}" if "있음" in c_ else "")
+            + "  (수량은 내지 않음, 근거는 엑셀 방충망_근거 시트)")
+    except Exception as ex:
+        log(f"금속 방충망 근거 찾기 실패: {ex}")
+    # 금속 ④⑤ 근거(2026-11-30): 사다리·우편함·배연창·난간이 도면 어디에 어떻게 적혀 있는지만 모은다(수량·단위 없음, 질문모음 41~56 답 대기).
+    # 새 시트 금속_근거 한 장과 금속물량 시트에 항목마다 한 줄. 창호 수량·금속 합계·다른 시트는 바꾸지 않는다. 항목마다 따로 격리한다.
+    ev_rows = []
+    try:
+        from takeoff.metal import evidence as _ev
+        ev_lines = []
+        for _nm, _fn in (("사다리·우편함", lambda: _ev.ladder_mail_evidence(frames, kinds, plan_counts, SKIPPED_FILES)),
+                         ("배연창", lambda: _ev.smoke_evidence(frames, kinds, items, plan_counts, SKIPPED_FILES)),
+                         ("난간", lambda: _ev.rail_evidence(frames, kinds, plan_counts, SKIPPED_FILES))):
+            try:
+                _rows, _summ = _fn()
+                ev_rows += _rows
+                if isinstance(_summ, dict):
+                    ev_lines += _ev.metal_rows(_summ)
+                else:
+                    ev_lines.append(("금속 근거", _nm, "", None, None, "", None, _summ))
+            except Exception as ex:
+                log(f"금속 {_nm} 근거 찾기 실패: {ex}")
+                ev_lines.append(("금속 근거", _nm, "", None, None, "", None, f"근거 찾기 실패(판독 못 함): {str(ex).splitlines()[0] if str(ex) else type(ex).__name__}"))
+        meta["_metal_evidence"] = _ev.sheet_rows(ev_rows)
+        if metal is not None:
+            metal += ev_lines
+        _cnt = {}
+        for _r in ev_rows:
+            _k = _r["항목"].split("(")[0]
+            if not str(_r.get("근거 종류", "")).startswith("미발견"):
+                _cnt[_k] = _cnt.get(_k, 0) + 1
+        log("금속: 사다리·우편함·배연창·난간 근거 " + (", ".join(f"{k} {v}줄" for k, v in _cnt.items()) or "없음") + "  (수량은 내지 않음, 근거는 엑셀 금속_근거 시트)")
+    except Exception as ex:
+        log(f"금속 근거(사다리·우편함·배연창·난간) 찾기 실패: {ex}")
     if meta.get("_confidence"):
         log(f"현장 신뢰도: {meta['_confidence'][0]} — " + "; ".join(meta["_confidence"][1]))
     saved = write_report(out, items, plan_counts, [], est, meta, derived, metal)
@@ -598,6 +818,18 @@ def run_cad(path, estimate=None, out=None, log=print):
         rv_path, rv_note = write_review(rv, items, plan_counts, fq, title=os.path.basename(path), time_limit=REVIEW_LIMIT_SEC)
         if rv_path:
             log(f"검토도면 저장: {rv_path}")
+        from takeoff import review as _rv
+        lm_ = _rv.LAST_METAL
+        miss_ = len(lm_.get("missing") or []) if lm_.get("total") else 0
+        if lm_.get("total") and (miss_ or not rv_path or lm_.get("error")):
+            if not rv_path:
+                miss_ = lm_["total"]
+            checks.append(f"[금속] 검토도면에 금속 자리 표시 {lm_['total']}곳 중 {miss_}곳 빠짐"
+                          + (f" (번호 {', '.join(str(n) for n in (lm_.get('missing') or [])[:20])}{' …' if miss_ > 20 else ''})" if lm_.get("missing") else "")
+                          + (f" (오류: {lm_['error']})" if lm_.get("error") else "") + " → 엑셀 금속_확인자리 시트의 위치로 찾을 것")
+            meta["_checks"] = checks
+            if not rv_note:
+                rv_note = f"검토도면 금속 자리 {miss_}곳 빠짐"
     except Exception as ex:
         rv_note = f"검토도면 생성 실패: {str(ex).splitlines()[0] if str(ex) else type(ex).__name__}"
     if rv_note:

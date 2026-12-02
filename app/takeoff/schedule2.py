@@ -35,6 +35,991 @@ IGNORE_TYPES = {"FL", "SL", "CL", "GL", "EL", "UP", "DN", "N", "S", "E", "W", "A
 
 STACKED = {}      # (파일, 도면명) → 같은 자리에 겹쳐 그려져 하나로 센 부호 글자 수
 
+# v28 (2026-11-26, N현장 일람표 오독 고침)
+P1_FIG = True      # 그림 밑(옆) 부호 양식: 머리 부호 칸이 아니라 그림 밑 부호가 가리키는 그림에서 크기를 읽는다
+P2_WALL = True     # 이어진 가로 치수 합의 가운데 조각 아래 창틀 가로선이 없으면(벽) 합을 폭으로 확정하지 않는다
+P3_HWROW = True    # 표 왼쪽에 '부속 철물' 행 이름이 있으면 그 행·그 부호 칸 글만 철물(힌지) 판정용으로 따로 둔다
+P4_PAIR = True     # 한 줄의 'N개소 (n/TYPE)' 여럿은 쌍으로 읽어 이 부호와 정확히 맞는 쌍만 쓴다
+# v32: 행 이름 양식 넓힘(공백을 지운 뒤 전체 일치). N현장·L현장 '부속 철물', E현장·K현장·L현장중앙 '철 물', R현장'기타 부속철물'.
+# O현장 '부 속' 은 넣지 않는다: O현장 일람표는 부호(1/FSD)가 '부 속' 행 왼쪽 작은 칸에 같이 있어 _hw_row 가 다음 줄 칸(남의 철물 글)을 읽는다(ASD-1 ← SD-3 글).
+HWROW_RE = re.compile(r"^(부속철물|철물|기타부속철물)$")
+# v33 (2026-11-28, N현장 일람표-3, 검토자 검토 A·B·C)
+REF_IN_FIG = True  # 그림 칸 속 참조 부호(AW-9 칸 속 방풍실 평면의 '3/SSD')를 일람표 줄에서 뺀다. 칸의 주인(머리 부호·개소 행)이 따로 있다는 근거가 있을 때만
+QTY_ROW_FILL = True  # 개수를 못 읽은 부호: '위치및 개소' 행 한 칸에서 머리 부호 하나와 남은 'N개소' 글 하나가 서로 하나씩 대응할 때만 채운다
+SIMPLE_QTY_RE = re.compile(r"^\s*[*※]?\s*(\d{1,3})\s*개소\s*$")
+PAIR_RE = re.compile(r"(\d{1,4})\s*개소\s*\(\s*([0-9A-Za-z]{1,4}(?:\s*-\s*[0-9A-Za-z]{1,4})?)\s*/\s*([A-Z]{1,5})\s*\)")
+# v35 (2026-11-30, 검토자 검토 '칸나누기_층별표')
+HW_SPLIT = True        # '부속 철물' 칸 사이 세로 괘선이 없는 나란한 부호: 위 두 행의 사양 열 정렬이 확인될 때만 칸을 나눠 읽는다 (끄면 v34)
+HEAD_QTY_TABLE = True  # 부호 머리 칸 옆 층별 수량표(B1F…TOTAL)를 비교 전용 값(it.head_qty)으로 읽는다. 수량 결정에는 쓰지 않는다 (끄면 v34)
+
+
+def _h_rules(lines, y_lo, y_hi, xa, xb, minlen):
+    """y_lo < y < y_hi 에서 [xa, xb] 를 한 줄로 덮고 길이가 minlen 이상인 가로 괘선(같은 높이 조각은 이어 붙임)의 y 목록."""
+    groups = {}
+    for y, a, b in lines.h:
+        if y_lo < y < y_hi:
+            groups.setdefault(round(y / (lines.tol * 2)), []).append((a, b, y))
+    out = []
+    for lst in groups.values():
+        lst.sort()
+        ca, cb = None, None
+        for a, b, _ in lst + [(float("inf"), float("inf"), 0)]:
+            if cb is None or a > cb + lines.tol * 2:
+                if cb is not None and ca <= xa + lines.tol and cb >= xb - lines.tol and cb - ca >= minlen:
+                    out.append(sum(y for _, _, y in lst) / len(lst))
+                    break
+                ca, cb = a, b
+            else:
+                cb = max(cb, b)
+    return sorted(out)
+
+
+def _v_rules(lines, y0, y1, xlo, xhi, cover=0.9):
+    """xlo < x < xhi 에서 [y0, y1] 을 cover 이상 덮는 세로 괘선의 x 목록 (같은 x 조각은 합쳐 셈)."""
+    cols = {}
+    for x, a, b in lines.v:
+        if xlo < x < xhi and b > y0 and a < y1:
+            cols.setdefault(round(x / (lines.tol * 2)), []).append((max(a, y0), min(b, y1), x))
+    out = []
+    L = max(y1 - y0, 1e-9)
+    for lst in cols.values():
+        lst.sort()
+        cov, ca, cb = 0.0, None, None
+        for a, b, _ in lst:
+            if cb is None or a > cb:
+                if cb is not None:
+                    cov += cb - ca
+                ca, cb = a, b
+            else:
+                cb = max(cb, b)
+        if cb is not None:
+            cov += cb - ca
+        if cov >= cover * L:
+            out.append(sum(x for _, _, x in lst) / len(lst))
+    return sorted(out)
+
+
+def _figure_tags(tags, lines, h):
+    """P1: '그림 밑 부호' 양식 찾기. 같은 부호 글자가 같은 표 칸(사이에 세로 괘선 없음)에 두 번 있고,
+    위의 것(머리 부호)은 부호 행에, 아래 것(그림 부호)은 그 밑 그림 영역(dy ≥ 5h)에 있으며, 둘 사이에 '부호 / 형태 및 치수'
+    경계 가로 괘선이 꼭 하나 있을 때만. 반환: {id(머리 태그): [(그림 태그, 경계 y)]}, {id(그림 태그)}"""
+    by = {}
+    for tg in tags:
+        by.setdefault(tg[0], []).append(tg)
+    fig_of, fig_ids = {}, set()
+    for code, lst in by.items():
+        if len(lst) < 2:
+            continue
+        lst = sorted(lst, key=lambda t: t[3].cy)
+        head = lst[0]
+        hb = max(head[3].y1, head[4].y1)
+        for fg in lst[1:]:
+            ft = min(fg[3].y0, fg[4].y0)
+            if fg[3].cy - head[3].cy < h * 5:
+                continue
+            xa, xb = sorted((head[3].cx, fg[3].cx))
+            rules = _h_rules(lines, hb, ft, xa, xb, h * 20)
+            if len(rules) != 1 or rules[0] - hb > h * 4:
+                continue              # 경계 괘선이 없거나(그림 안의 평면 표기: N현장 일람표-3 SSD-3) 여럿이면(다른 행) 아니다
+            if _v_rules(lines, head[3].cy, rules[0] + h * 2, xa + lines.tol, xb - lines.tol):
+                continue              # 사이에 표의 세로 괘선이 있으면 다른 칸이다
+            fig_of.setdefault(id(head), []).append((fg, rules[0]))
+            fig_ids.add(id(fg))
+    return fig_of, fig_ids
+
+
+def _fig_box(lines, dims, fg, y_lim, h):
+    """P1: 그림 부호 fg 가 가리키는 그림 틀과 그 치수. 부호가 그림 아래면 가로 범위가 겹치는 바로 위 틀,
+    그림 오른쪽이면 세로 범위가 겹치는 바로 왼쪽 틀. 반환 dict(kind, box, W, H, why). 틀을 하나로 못 정하면 box=None."""
+    tol = lines.tol
+    tx0, tx1 = min(fg[3].x0, fg[4].x0), max(fg[3].x1, fg[4].x1)
+    ty0, ty1 = min(fg[3].y0, fg[4].y0), max(fg[3].y1, fg[4].y1)
+
+    def merged(items):
+        items = sorted(items)
+        out, ca, cb = [], None, None
+        for a, b in items:
+            if cb is None or a > cb + tol * 2:
+                if cb is not None:
+                    out.append((ca, cb))
+                ca, cb = a, b
+            else:
+                cb = max(cb, b)
+        if cb is not None:
+            out.append((ca, cb))
+        return out
+
+    found = []
+    # (가) 그림 아래 부호: 경계 괘선 아래 ~ 부호 위 4h 안의 가로선 중 부호 가로 범위와 겹치는 가장 가까운 것 = 틀 아랫변
+    hb = [(y, a, b) for y, a, b in lines.h if y_lim + tol * 2 < y < ty0 and ty0 - y <= h * 4 and b > tx0 and a < tx1 and b - a >= h * 2]
+    if hb:
+        yb = max(y for y, _, _ in hb)
+        iv = [iv for iv in merged([(a, b) for y, a, b in lines.h if abs(y - yb) <= tol * 2]) if iv[1] > tx0 and iv[0] < tx1]
+        if len(iv) != 1:
+            found.append(("below", None, f"그림 아랫변 후보 {len(iv)}개"))
+        else:
+            X0, X1 = iv[0]
+            tops = []
+            for xe in (X0, X1):
+                vs = [(a, b) for x, a, b in lines.v if abs(x - xe) <= tol * 2 and abs(b - yb) <= tol * 2]
+                if not vs:
+                    continue
+                top = min(a for a, _ in vs)
+                while True:                    # 끊어 그린 세로선을 위로 이어 간다
+                    nx = [a for x, a, b in lines.v if abs(x - xe) <= tol * 2 and abs(b - top) <= tol * 2 and a < top - tol]
+                    if not nx:
+                        break
+                    top = min(nx)
+                tops.append(top)
+            # 두 옆변의 위끝이 다르면(한쪽에 다른 선이 겹쳐 길게 이어짐) 가까운 쪽부터, 그 높이에 윗변(가로선)이 실제로 있는 것만
+            tops = [t_ for t_ in sorted(set(tops), reverse=True) if lines.h_full(X0, X1, t_ - tol * 2, t_ + tol * 2, cover=0.8)]
+            if tops:
+                found.append(("below", (X0, tops[0], X1, yb), ""))
+            else:
+                found.append(("below", None, "그림 옆변을 못 찾음"))
+    # (나) 그림 오른쪽 부호: 부호 왼쪽 8h 안의 세로선 중 부호 세로 범위와 겹치는 가장 가까운 것 = 틀 오른변
+    vr = [(x, a, b) for x, a, b in lines.v if tx0 - h * 8 <= x < tx0 and b > ty0 and a < ty1 and b - a >= h]
+    if vr:
+        xr = max(x for x, _, _ in vr)
+        iv = [iv for iv in merged([(a, b) for x, a, b in lines.v if abs(x - xr) <= tol * 2]) if iv[1] > ty0 and iv[0] < ty1]
+        if len(iv) != 1:
+            found.append(("right", None, f"그림 오른변 후보 {len(iv)}개"))
+        else:
+            Y0, Y1 = iv[0]
+            lefts = []
+            for ye in (Y0, Y1):
+                hs = [(a, b) for y, a, b in lines.h if abs(y - ye) <= tol * 2 and abs(b - xr) <= tol * 2]
+                if not hs:
+                    continue
+                lf = min(a for a, _ in hs)
+                while True:
+                    nx = [a for y, a, b in lines.h if abs(y - ye) <= tol * 2 and abs(b - lf) <= tol * 2 and a < lf - tol]
+                    if not nx:
+                        break
+                    lf = min(nx)
+                lefts.append(lf)
+            # 윗변·아랫변의 왼끝이 다르면(아랫변이 층 레벨선 '1FL+2100' 에 이어진 N현장 AW-2-3) 가까운 쪽부터, 그 자리에 왼변(세로선)이 실제로 있는 것만
+            lefts = [l_ for l_ in sorted(set(lefts), reverse=True) if lines.v_coverage(l_ - tol * 2, l_ + tol * 2, Y0, Y1) >= 0.8]
+            if lefts and Y0 > y_lim:
+                found.append(("right", (lefts[0], Y0, xr, Y1), ""))
+            else:
+                found.append(("right", None, "그림 윗변·아랫변을 못 찾음"))
+    if not found:
+        return {"kind": None, "box": None, "why": "부호 바로 위·왼쪽에 그림 틀이 없음"}
+    if len(found) > 1:
+        return {"kind": "/".join(k for k, _, _ in found), "box": None, "why": "부호 위와 왼쪽에 모두 그림 틀 후보가 있음"}
+    kind, box, why = found[0]
+    if box is None:
+        return {"kind": kind, "box": None, "why": why}
+    X0, Y0, X1, Y1 = box
+    mw, mh = max(tol * 2, 0.01 * (X1 - X0)), max(tol * 2, 0.01 * (Y1 - Y0))
+    ws = [d for d in dims if d["o"] == "h" and abs(d["span"][0] - X0) <= mw and abs(d["span"][1] - X1) <= mw]
+    hs_ = [d for d in dims if d["o"] == "v" and abs(d["span"][0] - Y0) <= mh and abs(d["span"][1] - Y1) <= mh]
+    big = lambda lst: int(round(_shown(max(lst, key=lambda d: d["val"])))) if lst else None
+    return {"kind": kind, "box": box, "W": big(ws), "H": big(hs_), "why": ""}
+
+
+def _wall_gap(rd, dw, lines, top, bottom):
+    """P2: 폭 dw 가 이어진 가로 치수 합일 때, 그 사슬(조각 3개 이상)에서 가운데 조각 아래 창틀 가로선 덮임이 30% 미만이고
+    양 끝 조각은 80% 이상이면 {pieces, cov} (벽·빈 구간을 사이에 둔 두 틀). 창틀 선 = 칸 [top,bottom] 안의 가로선 중 사슬 전체 길이의 1.1배 이하."""
+    hs = sorted([d for d in rd if d["o"] == "h" and d["val"] >= 1], key=lambda d: d["ty"])
+    rows, cur, last = [], [], None
+    for d in hs:
+        if last is not None and d["ty"] - last > CHAIN_LINE_TOL:
+            rows.append(cur)
+            cur = []
+        cur.append(d)
+        last = d["ty"]
+    if cur:
+        rows.append(cur)
+    best = None
+    for lst in rows:
+        lst = sorted(lst, key=lambda d: d["span"][0])
+        tol = max(max(d["val"] for d in lst) * 0.003, 3)
+        ch, end = [], None
+        for d in lst:
+            if end is not None and -tol <= d["span"][0] - end <= CHAIN_GAP_MM:
+                ch.append(d)
+            else:
+                ch = [d]
+            end = d["span"][1]
+            if len(ch) >= 3 and abs(sum(_chain_pieces(ch)) - dw) <= 3:
+                best = list(ch)
+    if not best:
+        return None
+    tot = best[-1]["span"][1] - best[0]["span"][0]
+
+    def cov(a, b):
+        iv = sorted((max(x0, a), min(x1, b)) for y, x0, x1 in lines.h if top <= y <= bottom and x1 > a and x0 < b and (x1 - x0) <= tot * 1.1)
+        c, ca, cb = 0.0, None, None
+        for p, q in iv:
+            if cb is None or p > cb:
+                if cb is not None:
+                    c += cb - ca
+                ca, cb = p, q
+            else:
+                cb = max(cb, q)
+        if cb is not None:
+            c += cb - ca
+        return c / max(b - a, 1e-9)
+    cs = [round(cov(d["span"][0], d["span"][1]), 2) for d in best]
+    if cs[0] >= 0.8 and cs[-1] >= 0.8 and any(c < 0.3 for c in cs[1:-1]):
+        return {"pieces": [int(round(v)) for v in _chain_pieces(best)], "cov": cs}
+    return None
+
+
+def _hw_row(lines, sheet, tg, labels, y_next, h):
+    """P3: 부호 아래 첫 '부속 철물' 행(위아래 가로 괘선 사이)에서 그 부호 칸(세로 괘선 사이) 안의 글.
+    반환 (글 또는 None, 상태). 글이 빈 문자열이면 행은 찾았고 칸이 비어 있는 것(철물 표기 없음)."""
+    tt = tg[3]
+    lab = [t for t in labels if tt.cy < t.cy < y_next]
+    if not lab:
+        return None, "못찾음"
+    lb = min(lab, key=lambda t: t.cy)
+    tol = lines.tol
+    ys = [y for y, a, b in lines.h if a - tol <= tt.cx <= b + tol]          # 이 부호 칸 자리를 지나는 가로 괘선 (표 괘선이 칸마다 끊겨 그려져도 됨)
+    up = [y for y in ys if lb.cy - h * 4 < y < lb.cy - tol]
+    dn = [y for y in ys if lb.cy + tol < y < lb.cy + h * 4]
+    if not up or not dn:
+        return None, "못찾음"
+    y0, y1 = max(up), min(dn)
+    xs = lines.v_at((y0 + y1) / 2, lb.x1 - tol, float("inf"))
+    left = [x for x in xs if x <= tt.cx]
+    right = [x for x in xs if x >= tt.cx]
+    if not left or not right:
+        return None, "못찾음"
+    xl, xr = max(left), min(right)
+    got = sorted([t for t in sheet.texts if t.angle == 0 and t is not lb and xl < t.cx < xr and y0 < t.cy < y1], key=lambda t: (round(t.cy / h), t.cx))
+    return " ".join(t.text.strip() for t in got), f"찾음 ('{lb.text.strip()}' 행, 칸 x {xl:.0f}~{xr:.0f})"
+
+
+def _hw_band(lines, tt, labels, y_next, h):
+    """_hw_row 와 같은 계산으로 부호 아래 첫 '부속 철물' 행의 (y0, y1, 행 이름 글자). 못 찾으면 None."""
+    lab = [t for t in labels if tt.cy < t.cy < y_next]
+    if not lab:
+        return None
+    lb = min(lab, key=lambda t: t.cy)
+    tol = lines.tol
+    ys = [y for y, a, b in lines.h if a - tol <= tt.cx <= b + tol]
+    up = [y for y in ys if lb.cy - h * 4 < y < lb.cy - tol]
+    dn = [y for y in ys if lb.cy + tol < y < lb.cy + h * 4]
+    if not up or not dn:
+        return None
+    return max(up), min(dn), lb
+
+
+def _hw_resolve(items, sheet, lines, labels, h):
+    """v35 HW_SPLIT (검토자 검토 2026-11-30 A·B): '부속 철물' 행에서 같은 줄 부호 둘 이상이 세로 괘선 없는 한 칸으로 읽혔거나(G현장 반 장 오른쪽,
+    R현장ASD-2A·ASD-3), 행 이름 칸과 부호 칸 사이 괘선이 없어 칸을 못 찾은 부호(G현장 반 장 왼쪽)의 칸을 다시 정한다.
+    나누는 근거는 도면의 열 배치뿐이다: '부속 철물' 행 바로 위 두 행(프레임·문/유리 같은 속성 행)에서 부호마다 자기 열의 사양 글이 있고,
+    그 글의 왼끝이 두 행에서 같은 x 이고, 부호 글자에서 그 열까지의 거리가 부호마다 같고(같은 배열의 반복), 철물 행의 글도 각 열의 왼끝에 정렬되고,
+    열 사이(앞 열 글의 오른끝 ~ 다음 부호 글자 왼끝)에 세 행 어느 글도 걸치지 않을 때만(그 틈 안 어느 x 로 잘라도 글의 귀속이 같음).
+    - 열 하나라도 위 두 행에 사양 글이 없으면(부호가 한 칸 안에 붙어 있는 양식: N현장 FSD-1/FSD-1-1) 진짜 공용 칸으로 보고 그대로 둔다.
+    - 그 밖의 조건이 깨지면 나누지 않고 it.hw_split_note 에 '공용 또는 경계 미확정' 을 남긴다.
+    - 행 이름 칸과 첫 부호 사이에 괘선이 없으면, 행 이름 쪽 글의 오른끝과 첫 부호 글자 왼끝 사이 틈을 바깥 경계로 쓴다(그 틈에 글이 없을 때만).
+    모든 부호에 it.hw_cell = {box, label, split} 을 둔다(방충망 screen.code_cells 가 같은 칸을 쓰도록)."""
+    tol = lines.tol
+    INF = float("inf")
+    tagboxes = [it.tag_box for it in items]
+
+    def is_tagtext(t):
+        return any(b[0] - tol <= t.x0 and t.x1 <= b[2] + tol and b[1] - tol <= t.y0 and t.y1 <= b[3] + tol for b in tagboxes)
+
+    recs = []
+    for it in items:
+        tt, y_next = it._hw_ctx
+        bd = _hw_band(lines, tt, labels, y_next, h)
+        if bd is None:
+            continue
+        y0, y1, lb = bd
+        xs_all = lines.v_at((y0 + y1) / 2, -INF, INF)
+        L = max([x for x in xs_all if x <= tt.cx], default=None)
+        R = min([x for x in xs_all if x >= tt.cx], default=None)
+        if it.hw_row is not None:
+            xs = lines.v_at((y0 + y1) / 2, lb.x1 - tol, INF)
+            xl = max(x for x in xs if x <= tt.cx)
+            xr = min(x for x in xs if x >= tt.cx)
+            it.hw_cell = {"box": (xl, y0, xr, y1), "label": lb, "split": False}
+        recs.append((it, tt, y0, y1, lb, L, R))
+    # 같은 행 이름·같은 위아래 괘선·같은 바깥 세로 괘선·같은 부호 줄끼리 묶음
+    groups = {}
+    for r in recs:
+        it, tt, y0, y1, lb, L, R = r
+        if L is None or R is None:
+            continue
+        key = (id(lb), round(y0 / (tol * 2)), round(y1 / (tol * 2)), round(L / (tol * 2)), round(R / (tol * 2)))
+        g = groups.setdefault(key, [])
+        g.append(r)
+    for key, g in groups.items():
+        # 부호 줄(부호 글자 아래끝)로 다시 나눔
+        rows_ = []
+        for r in sorted(g, key=lambda r: r[0].tag_box[3]):
+            for rw in rows_:
+                if abs(rw[0] - r[0].tag_box[3]) <= h:
+                    rw[1].append(r)
+                    break
+            else:
+                rows_.append([r[0].tag_box[3], [r]])
+        for _, G in rows_:
+            G.sort(key=lambda r: r[0].tag_box[0])
+            its = [r[0] for r in G]
+            merged = len(G) >= 2
+            missing = any(it.hw_row is None for it in its)
+            if not (merged or missing):
+                continue
+            _, _, y0, y1, lb, L, R = G[0]
+            res = _hw_columns(its, sheet, lines, lb, y0, y1, L, R, h, is_tagtext)
+            if res is None:
+                continue                      # 열 구조 없음: 진짜 공용 칸(또는 원래대로 못 찾음) — 그대로
+            if isinstance(res, str):
+                if merged:
+                    nb = ", ".join(it.code for it in its)
+                    for it in its:
+                        it.hw_split_note = f"같은 줄 부호 {nb} 의 '부속 철물' 칸 사이에 세로 괘선이 없음: 공용 또는 경계 미확정({res}) — 확인"
+                continue
+            for it, (a, b, txt) in zip(its, res):
+                it.hw_row = txt
+                why = ("칸 사이 세로 괘선 없이 나란한 부호" if len(its) > 1 else "행 이름 칸과 부호 칸 사이 세로 괘선 없음")
+                it.hw_row_status = f"찾음 ('{lb.text.strip()}' 행, 칸 x {a:.0f}~{b:.0f}; {why} — 위 두 행의 사양 열 정렬로 칸을 정함)"
+                it.hw_cell = {"box": (a, y0, b, y1), "label": lb, "split": True}
+                it.hw_split_note = (f"'부속 철물' 행에 {why}: 위 두 행의 사양 열 정렬로 이 부호 칸을 정해 읽음"
+                                    + (f"(같은 줄 부호 {', '.join(o.code for o in its if o is not it)})" if len(its) > 1 else "")
+                                    + " — 확인")
+
+
+def _hw_columns(its, sheet, lines, lb, y0, y1, L, R, h, is_tagtext):
+    """_hw_resolve 의 열 판정. 반환: None(열 구조 없음 → 손대지 않음) / str(구조는 있으나 조건이 깨짐: 이유) /
+    [(칸 왼끝, 칸 오른끝, 글)] (부호 순서대로)."""
+    tol = lines.tol
+    xa = its[0].tag_box[0]
+    ys = [y for y in _h_rules_all(lines, y0 - h * 12, y0 - tol, xa, R - tol * 3)]
+    if len(ys) < 2:
+        return None
+    r1 = (ys[-1], y0)
+    r2 = (ys[-2], ys[-1])
+    if r1[1] - r1[0] > h * 5 or r2[1] - r2[0] > h * 5:
+        return None                            # 바로 위가 속성 행이 아님(그림 칸)
+    starts = [it.tag_box[0] for it in its]
+    ends = starts[1:] + [R]
+
+    def txts(ya, yb, xlo, xhi):
+        return [t for t in sheet.texts if t.angle == 0 and (t.text or "").strip() and t is not lb and not is_tagtext(t)
+                and xlo - tol <= t.cx <= xhi + tol and ya < t.cy < yb]
+
+    # 바깥 왼쪽: 실제 괘선 L 과 첫 부호 사이에 행 이름 칸이 들어 있으면(괘선 없음) 그 칸 글의 오른끝 ~ 첫 부호 왼끝 틈
+    if lb.x1 > L + tol:
+        if lb.x1 >= xa - tol:
+            return "행 이름 글이 첫 부호 자리까지 걸침"
+        left_txt = [t for t in txts(r2[0], y1, L, xa) if t.cx < xa]
+        lab_end = max([t.x1 for t in left_txt] + [lb.x1])
+        if lab_end >= xa - tol:
+            return "행 이름 칸 글과 첫 부호 사이에 틈이 없음"
+        outer_left = (lab_end + xa) / 2.0
+    else:
+        outer_left = L
+    col_a = []
+    for i, it in enumerate(its):
+        a_r = []
+        for ya, yb in (r1, r2):
+            T = [t for t in txts(ya, yb, starts[i] - h, ends[i]) if t.x0 >= starts[i] - h]
+            if not T:
+                return None                    # 이 부호 열에 사양 글이 없음 → 부호들이 한 칸 안에 붙은 양식으로 봄
+            a_r.append(min(t.x0 for t in T))
+        if abs(a_r[0] - a_r[1]) > h:
+            return "위 두 행의 사양 글 왼끝이 맞지 않음"
+        col_a.append(min(a_r))
+    offs = [a - s for a, s in zip(col_a, starts)]
+    if max(offs) - min(offs) > h * 1.5:
+        return "부호에서 사양 열까지의 거리가 부호마다 다름"
+    out = []
+    cuts = []
+    for i in range(len(its)):
+        lo = outer_left if i == 0 else cuts[-1]
+        allT = [t for t in txts(r2[0], y1, starts[i] - h, ends[i]) if t.x0 >= starts[i] - h]
+        if i + 1 < len(its):
+            right_end = max([t.x1 for t in allT if t.x0 < ends[i] - h] + [its[i].tag_box[2]])
+            nxtT = [t for t in txts(r2[0], y1, starts[i + 1] - h, ends[i + 1]) if t.x0 >= starts[i + 1] - h]
+            next_start = min([t.x0 for t in nxtT] + [starts[i + 1]])
+            if right_end >= next_start - tol:
+                return "앞 열의 글이 다음 열 자리까지 걸침"
+            cuts.append((right_end + next_start) / 2.0)
+            hi = cuts[-1]
+        else:
+            hi = R
+        band = sorted([t for t in sheet.texts if t.angle == 0 and (t.text or "").strip() and t is not lb and lo < t.cx < hi and y0 < t.cy < y1],
+                      key=lambda t: (round(t.cy / h), t.cx))
+        if any(t.x0 < lo - tol or t.x1 > hi + tol for t in band):
+            return "철물 행 글이 열 경계를 가로지름"
+        if not band:
+            return "나눈 칸 하나가 비어 있음"
+        if abs(min(t.x0 for t in band) - col_a[i]) > h:
+            return "철물 행 글이 사양 열 왼끝에 정렬되지 않음"
+        out.append((lo, hi, " ".join(t.text.strip() for t in band)))
+    return out
+
+
+HEAD_FLOOR_RE = re.compile(r"^(?:B(\d{1,2})F?|지하(\d{1,2})층?|(\d{1,2})F|지상(\d{1,2})층?|(\d{1,2})층|(RF|PH)|(옥탑)층?|(지붕)층?)$", re.I)
+HEAD_TOTAL_RE = re.compile(r"^(?:TOTAL|계|합계|소계)$", re.I)
+HEAD_VAL_RE = re.compile(r"^(?:(\d{1,4})|([-–—－]))$")
+
+
+def head_floor_key(s):
+    """층 이름 글 → 평면도 집계의 층 키(B1, 1F, RF, PH). 층 표기가 아니면 None."""
+    m = HEAD_FLOOR_RE.match(re.sub(r"\s", "", s or ""))
+    if not m:
+        return None
+    if m.group(1) or m.group(2):
+        return f"B{int(m.group(1) or m.group(2))}"
+    if m.group(3) or m.group(4) or m.group(5):
+        return f"{int(m.group(3) or m.group(4) or m.group(5))}F"
+    if m.group(6):
+        return m.group(6).upper()
+    if m.group(7):
+        return "PH"
+    return "RF"
+
+
+# v36 (2026-12-01, L현장 AW-23, 검토자 검토 '검토_2026-12-01_AW23_층레벨선')
+LEVEL_LINE_EXT = True  # 그림 칸 안의 층 레벨 선(지붕/4층 F.L/3층 F.L…)에서 잘린 칸을 그 부호 칸만 늘린다. 공통 괘선 목록은 그대로 (끄면 v35)
+# 칸 안 층 레벨 글: 글 전체가 레벨 표기일 때만(공백 지움). '지붕'·'옥탑'은 단독도. 전역 LEVEL_RE(눕힌 그림 판정)는 넓히지 않는다
+LEVEL_LABEL_RE = re.compile(r"(?:(?:(?:B|지하)\d{1,2}층?|\d{1,2}층|옥탑층?|지붕층?|PH|RF)/?[SFG]\.?L\.?|지붕층?|옥탑층?)", re.I)
+
+
+def _level_label(sheet, y, l, r, h):
+    """가로선 y 바로 위(글자 높이 1.5배 안)에 붙은 층 레벨 글(칸 x 범위 안). 없으면 None. 반환: 정규화한 레벨 이름."""
+    for t in sheet.texts:
+        if t.angle != 0 or not (l < t.cx < r) or not (y - h * 1.5 <= t.cy < y):
+            continue
+        s = re.sub(r"\s", "", t.text or "")
+        if LEVEL_LABEL_RE.fullmatch(s):
+            return re.sub(r"/?[SFG]\.?L\.?$", "", s.upper())
+    return None
+
+
+def _level_triangle(sheet, y, l, r, tol, h):
+    """가로선 y 위에 꼭짓점이 닿는 레벨 삼각형(▽: 두 사선이 선 위 한 점에서 만나고 다른 끝은 선 위쪽)의 x. 없으면 None."""
+    apex = {}
+    for x0, y0, x1, y1 in sheet.segments:
+        if abs(x0 - x1) <= tol or abs(y0 - y1) <= tol:
+            continue
+        for (ax, ay), (bx, by) in (((x0, y0), (x1, y1)), ((x1, y1), (x0, y0))):
+            if abs(ay - y) <= tol * 2 and l < ax < r and y - h * 2 <= by < y - tol and abs(bx - ax) <= h * 2:
+                apex.setdefault(round(ax / (tol * 2)), []).append(bx - ax)
+    for k, ds_ in apex.items():
+        if any(d < 0 for d in ds_) and any(d > 0 for d in ds_):
+            return k * tol * 2
+    return None
+
+
+def _level_ext(c, tg, tags, sheet, lines, h, y_max, near):
+    """v36 LEVEL_LINE_EXT: 아래쪽(below) 그림 칸 c 의 끝 괘선이 층 레벨 선이면 칸을 레벨 선 사슬의 끝까지 늘린다.
+    조건(모두 도면 근거):
+      - 칸 끝 선부터 칸 폭 전체를 가로지르는 가로선(괘선과 같은 조건)이 끊김 없이 2개 이상 이어지고, 각 선 바로 위에 서로 다른 층 레벨 글이 있다
+      - 늘려서 지우는 경계선(사슬의 마지막 선을 뺀 것) 중 하나 이상, 그리고 사슬 중간 선은 모두 칸 안쪽의 세로선(창틀)이 가로질러 이어진다
+      - 사슬 마지막 선(새 칸 끝)은 그 아래로 창틀 세로선·세로 치수가 이어지지 않는다
+      - 늘린 구간 안에 다른 부호 글·층별 수량표 머리·긴 글(속성 행)이 없고, 새 칸 끝 가까이(먼 쪽 가장자리)에 다른 부호 글이 없다
+    반환 (새 칸, 설명) 또는 (c, None)."""
+    l, t0, r, b0 = c
+    tol = lines.tol
+    code = tg[0]
+    hs = [y for y in lines.h_full(l, r, b0 - tol * 2, y_max, touch=True) if y >= b0 - tol * 2]
+    if not hs or abs(hs[0] - b0) > tol * 2:
+        return c, None
+    chain, names = [], []
+    for y in hs:
+        nm = _level_label(sheet, y, l, r, h)
+        if nm is None:
+            break
+        chain.append(y)
+        names.append(nm)
+    if len(chain) < 2 or len(set(names)) != len(names):
+        return c, None
+    nb = chain[-1]
+    inner_v = [(x, a, b) for x, a, b in lines.v if l + tol * 3 < x < r - tol * 3]
+
+    def crossed(y):
+        return any(a < y - h and b > y + h for x, a, b in inner_v)
+    if not all(crossed(y) for y in chain[1:-1]) or not any(crossed(y) for y in chain[:-1]):
+        return c, None
+    if crossed(nb):
+        return c, None
+    if any(d["o"] == "v" and l <= d.get("px", d["tx"]) <= r and d["span"][0] < nb - h and d["span"][1] > nb + h
+           for d in (getattr(sheet, "dims", None) or [])):
+        return c, None
+    for o in tags:
+        if o is tg or o[0] == code:
+            continue
+        for tx in (o[3], o[4]):
+            if l - h <= tx.cx <= r + h and b0 - h < tx.cy <= nb + near:
+                return c, None
+    ext_t = [t for t in sheet.texts if l < t.cx < r and b0 < t.cy < nb]
+    for t in ext_t:
+        s = re.sub(r"\s", "", t.text or "")
+        if HEAD_TOTAL_RE.match(s):
+            return c, None
+        if t.angle == 0 and head_floor_key(s) and LEVEL_LABEL_RE.fullmatch(s) is None \
+                and sum(1 for u in ext_t if u.angle == 0 and abs(u.cy - t.cy) <= h * 0.6 and head_floor_key(u.text)) >= 3:
+            return c, None
+        if len(s) > 8 and not NUM_RE.match(t.text) and not LEVEL_LABEL_RE.fullmatch(s):
+            return c, None
+    tri = sum(1 for y in chain if _level_triangle(sheet, y, l, r, tol, h) is not None)
+    note = (f"그림 칸 안의 층 레벨 선 {len(chain)}개({' / '.join(names)}, 레벨 삼각형 {tri}개)를 창틀 세로선이 가로질러 이어짐 → "
+            f"칸 끝 괘선이 아니라 그림 속 선으로 보고 칸을 {nb - b0:,.0f} 늘림(마지막 레벨 선 아래로는 창틀·치수가 없음)")
+    return (l, t0, r, nb), note
+
+
+def _frame_span_ok(lines, rd, hgt):
+    """v36: 레벨 선으로 늘린 칸의 높이 검사. 고른 높이 hgt 와 같은 세로 치수(또는 끝이 이어진 세로 치수 사슬)의 양 끝이
+    창틀 양쪽 세로선(폭 치수 양 끝 띠)이 끊김 없이 이어지는 구간의 위·아래 끝과 맞으면 True.
+    층 높이 사슬(지붕~2층 바닥 11,100 처럼 창틀 밖 바닥까지 잰 것)은 아래 끝이 창틀 끝과 맞지 않아 걸러진다."""
+    hs = [d for d in rd if d["o"] == "h" and d["val"] >= MIN_SIZE]
+    vs = [d for d in rd if d["o"] == "v" and d["val"] >= 1]
+    if not hs or not vs or not hgt:
+        return False
+    wd = max(hs, key=lambda d: d["val"])
+    wa, wb = wd["span"]
+    tol = lines.tol
+    e = max(tol * 6, 0.06 * (wb - wa))
+    tolv = max(30, hgt * 0.002)
+    spans = [d["span"] for d in vs if abs(d["val"] - hgt) <= tolv]
+    for sm in chain_sums(vs, members=True):
+        if abs(sm[0] - hgt) <= tolv and sm[1]:
+            spans.append((min(d["span"][0] for d in sm[1]), max(d["span"][1] for d in sm[1])))
+    for a, b in spans:
+        ok = True
+        for xa, xb in ((wa - tol * 2, wa + e), (wb - e, wb + tol * 2)):
+            segs = sorted((s0, s1) for x, s0, s1 in lines.v if xa <= x <= xb)
+            lo = hi = None
+            for s0, s1 in segs:                     # 치수 구간 가운데를 지나는 세로선과 이어진 덩어리
+                if hi is None:
+                    if s0 <= (a + b) / 2 <= s1:
+                        lo, hi = s0, s1
+                elif s0 <= hi + tol * 2:
+                    hi = max(hi, s1)
+            if lo is not None:                      # 위쪽으로도 이어 붙인다
+                for s0, s1 in sorted(segs, key=lambda s: -s[1]):
+                    if s1 >= lo - tol * 2 and s0 < lo:
+                        lo = s0
+            if lo is None or abs(lo - a) > tolv or abs(hi - b) > tolv:
+                ok = False
+                break
+        if ok:
+            return True
+    return False
+
+
+# v37 (2026-12-01, L현장 CAW-2, 검토자 검토 '검토_2026-12-01_CAW2_난간판정' 가절)
+STEPPED_CW = True      # 일람표 칸 안 창틀이 높이가 다른 띠로 나뉘면(계단 모양 커튼월) 메모로 알린다. 크기 칸은 바꾸지 않는다
+FRAME_THRU_LEVEL = True  # 칸 안 한 줄 창틀 세로선이 중간 층 레벨 선을 가로질러 이어지면 여러 층에 걸친 창(다층 판정 근거)
+FOLD_RE = re.compile(r"^(?:90\s*°|90\s*도|절곡점)$")
+
+
+def _dim_scale(rd):
+    """도면 단위 → mm 비율(치수 값 / 측정 길이). 가로 치수 중 큰 것으로."""
+    hs = [d for d in rd if d["o"] == "h" and d["val"] >= MIN_SIZE and d["span"][1] - d["span"][0] > 0]
+    if not hs:
+        return None
+    d = max(hs, key=lambda d: d["val"])
+    return d["val"] / (d["span"][1] - d["span"][0])
+
+
+def _mullions(lines, l, t, r, b, sc):
+    """칸 x 범위 (l, r) 안(괘선 가까이 제외)에서 y 범위 (t, b) 와 겹치는 '창틀 세로선'.
+    창틀 세로선 = 같은 위·아래 끝(±70mm)을 가진 다른 세로선이 창틀 두께 거리(160mm) 안에 나란히 있는 선.
+    한 줄로 그은 치수 보조선·지시선·괘선은 짝이 없어 빠진다. 반환 [(x, a, b)] (a < b, 칸 밖으로 나간 끝은 자르지 않음)."""
+    tol = lines.tol
+    near, same = 160 / sc, 70 / sc
+    vs = [(x, a, b_) for x, a, b_ in lines.v if l + tol * 3 < x < r - tol * 3 and b_ > t and a < b and (b_ - a) * sc >= 300]
+    vs.sort()
+    out = []
+    for i, (x, a, b_) in enumerate(vs):
+        for j in range(max(0, i - 8), min(len(vs), i + 9)):
+            if j == i:
+                continue
+            x2, a2, b2 = vs[j]
+            if 0 < abs(x2 - x) <= near and abs(a2 - a) <= same and abs(b2 - b_) <= same:
+                out.append((x, a, b_))
+                break
+    return out
+
+
+def _top_pieces(rd, w):
+    """폭(w)을 이루는 맨 위 가로 치수 조각(서로 겹치지 않는 큰 치수부터). 조각 합이 w 와 같을 때만, 2개 이상일 때만. 반환 [(a, b, val)] x 순."""
+    hs = sorted([d for d in rd if d["o"] == "h" and d["val"] >= MIN_SIZE], key=lambda d: -d["val"])
+    pcs = []
+    for d in hs:
+        a, b = d["span"]
+        if any(min(b, pb) - max(a, pa) > 0.05 * min(b - a, pb - pa) for pa, pb, _ in pcs):
+            continue
+        pcs.append((a, b, d["val"]))
+    pcs.sort()
+    if len(pcs) < 2 or not w or abs(sum(v for _, _, v in pcs) - w) > max(5, w * 0.003):
+        return None
+    for (a0, b0, _), (a1, b1, _) in zip(pcs, pcs[1:]):
+        if abs(a1 - b0) > max(CHAIN_GAP_MM, 0.01 * (b1 - a0)):
+            return None
+    return pcs
+
+
+def _stepped_bands(lines, rd, w, region, h):
+    """v37 STEPPED_CW: 폭 치수 조각마다 그 안쪽 창틀 세로선의 위·아래 끝(띠). 반환 dict 또는 None.
+    bands: [(폭, 높이 또는 None, 칸 밖으로 이어짐)], stepped: 확인된 띠끼리 높이(위·아래 끝)가 다름, cut: 칸 밖으로 이어지는 띠가 있음."""
+    if lines is None or not rd or not w:
+        return None
+    sc = _dim_scale(rd)
+    pcs = _top_pieces(rd, w)
+    if not sc or not pcs:
+        return None
+    l, t, r, b = region
+    mul = _mullions(lines, l, t, r, b, sc)
+    tol = lines.tol
+    bands = []
+    for pa, pb, val in pcs:
+        inside = [(x, a, b_) for x, a, b_ in mul if pa + tol * 3 < x < pb - tol * 3]
+        if len({round(x / (tol * 4)) for x, _, _ in inside}) < 2:
+            bands.append((int(round(val)), None, None, False))
+            continue
+        lo, hi = min(a for _, a, _ in inside), max(b_ for _, _, b_ in inside)
+        cut = lo < t - tol * 2 or hi > b + tol * 2
+        bands.append((int(round(val)), lo, hi, cut))
+    known = [x for x in bands if x[1] is not None and not x[3]]
+    tolh = 300 / sc
+    stepped = len(known) >= 2 and any(abs(p[1] - q[1]) > tolh or abs(p[2] - q[2]) > tolh for p in known for q in known)
+    cut = any(x[3] for x in bands)
+    if not stepped and not (cut and any(x[1] is None for x in bands)):
+        return None
+    out = {"stepped": stepped, "cut": cut, "bands": []}
+    for val, lo, hi, c in bands:
+        hh = None if (lo is None or c) else int(round((hi - lo) * sc / 10.0)) * 10
+        out["bands"].append((val, hh, c))
+    if stepped and not cut and all(x[1] is not None for x in bands):
+        lo = min(x[1] for x in bands)
+        hi = max(x[2] for x in bands)
+        out["total_h"] = int(round((hi - lo) * sc / 10.0)) * 10
+        out["area"] = sum(v * hh for v, hh, _ in out["bands"]) / 1e6
+    return out
+
+
+def _level_lines(sheet, lines, l, t, r, b, h):
+    """칸 안의 층 레벨 선: 바로 위에 층 레벨 글(_level_label)이 붙은 가로선. 반환 [(y, 이름, x0, x1)] y 순(위에서 아래)."""
+    out = {}
+    for y, a, b_ in lines.h:
+        if not (t < y <= b + lines.tol * 2) or b_ <= l or a >= r or (b_ - a) < (r - l) * 0.2:
+            continue
+        nm = _level_label(sheet, y, l, r, h)
+        if nm is None:
+            continue
+        k = round(y / (lines.tol * 4))
+        if k not in out or (out[k][3] - out[k][2]) < (b_ - a):
+            out[k] = (y, nm, a, b_)
+    lv = sorted(out.values())
+    seen, res = set(), []
+    for y, nm, a, b_ in lv:
+        if nm in seen:
+            continue
+        seen.add(nm)
+        res.append((y, nm, a, b_))
+    return res
+
+
+def _frame_through_level(sheet, lines, rd, region, h):
+    """v37 FRAME_THRU_LEVEL: 칸 안 층 레벨 글이 2개 이상이고, 한 줄 창틀 세로선이 중간 층 레벨 선(맨 위·맨 아래 레벨 선이 아닌 것)을
+    위·아래로 (층 높이의 15% 이상씩) 가로질러 이어지면 근거 글을 돌려준다. 아니면 None."""
+    if lines is None or not rd:
+        return None
+    sc = _dim_scale(rd)
+    if not sc:
+        return None
+    l, t, r, b = region
+    lv = _level_lines(sheet, lines, l, t, r, b, h)
+    if len(lv) < 3:          # 중간 레벨 선이 있으려면 레벨 선이 셋 이상
+        return None
+    mul = _mullions(lines, l, t, r, b, sc)
+    hits = []
+    for i in range(1, len(lv) - 1):
+        y, nm, a, b_ = lv[i]
+        m = 0.15 * min(y - lv[i - 1][0], lv[i + 1][0] - y)
+        xs = [x for x, s0, s1 in mul if a - lines.tol <= x <= b_ + lines.tol and s0 < y - m and s1 > y + m]
+        if xs:
+            hits.append((nm, len(xs), min(xs), max(xs)))
+    if not hits:
+        return None
+    return (f"일람표 칸 안 층 레벨 글 {len(lv)}개({' / '.join(n for _, n, _, _ in lv)})이고 한 줄 창틀 세로선이 중간 층 레벨 선 "
+            + ", ".join(f"{nm}({n}줄)" for nm, n, _, _ in hits) + "을 끊김 없이 가로질러 이어짐 → 여러 층에 걸친 창")
+
+
+def _head_qty_table(it, sheet, lines, h, row_tags):
+    """v35 HEAD_QTY_TABLE (검토자 검토 2026-11-30 C·D): 부호 머리 칸 오른쪽의 층별 수량표(L현장 'B1F 1F 2F 3F 4F RF TOTAL' + 아래 값 줄)를 읽는다.
+    비교 전용: it.qty·qty_by_floor 에는 넣지 않는다. 결과는 it.head_qty(dict) 또는 it.head_qty_issue(이유 글, '표 판독 확인').
+    조건: 같은 머리 행(부호 자리를 지나는 위아래 가로 괘선 사이)에서 부호 글자 오른쪽부터 [그 칸의 실제 오른쪽 세로 괘선(머리 행 아래로 이어지는 선), 같은 줄 다음 부호 왼끝] 중
+    가까운 곳까지만 본다. 글 전체가 층 표기인 머리 글이 한 줄에 서로 다른 층 3개 이상, 그 줄 맨 끝에 독립된 TOTAL/계, 각 머리 열 아래에 값이 정확히 하나(숫자 또는 '-'),
+    층 값의 합(-는 0) = TOTAL 일 때만 쓴다."""
+    tol = lines.tol
+    INF = float("inf")
+    tb = it.tag_box
+    cx = (tb[0] + tb[2]) / 2.0
+    ys = [y for y, a, b in lines.h if a - tol <= cx <= b + tol]
+    up = [y for y in ys if y <= tb[1] + tol]
+    dn = [y for y in ys if y >= tb[3] - tol]
+    if not up or not dn:
+        return
+    top, bot = max(up), min(dn)
+    if bot - top > h * 8:
+        return
+    cell_r = min(lines.v_at(bot + h * 2, tb[2] + tol, INF) or [INF])
+    nxt = [o.tag_box[0] for o in row_tags if o is not it and o.tag_box[0] > tb[2] and abs(o.tag_box[3] - tb[3]) <= h * 1.5]
+    xr = min([cell_r] + nxt)
+    if xr == INF:
+        return
+    T = [t for t in sheet.texts if t.angle == 0 and (t.text or "").strip() and tb[2] - tol < t.cx < xr and top < t.cy < bot]
+    heads = [t for t in T if head_floor_key(t.text) or HEAD_TOTAL_RE.match(re.sub(r"\s", "", t.text))]
+    fl_heads = [t for t in heads if head_floor_key(t.text)]
+    if len({head_floor_key(t.text) for t in fl_heads}) < 3:
+        return                                   # 층별 표가 아님(또는 없음)
+    # 머리 글 한 줄
+    cy0 = statistics.median([t.cy for t in fl_heads])
+    line_ = sorted([t for t in heads if abs(t.cy - cy0) <= h * 0.6], key=lambda t: t.cx)
+    tots = [t for t in line_ if HEAD_TOTAL_RE.match(re.sub(r"\s", "", t.text))]
+    box = (min(t.x0 for t in line_), top, max(t.x1 for t in line_), bot)
+    where = f"{sheet.title} (도곽 {sheet.index}) 머리 칸 x {box[0]:.0f}~{box[2]:.0f}"
+    if len(tots) != 1 or line_[-1] is not tots[0]:
+        it.head_qty_issue = f"층별 표 머리 줄 끝에 TOTAL/계가 하나가 아님 ({where})"
+        return
+    keys = [head_floor_key(t.text) for t in line_[:-1]]
+    if None in keys or len(set(keys)) != len(keys):
+        it.head_qty_issue = f"층별 표 머리 줄에 층 표기가 아닌 글 또는 같은 층이 두 번 ({where})"
+        return
+    vals, raw = [], {}
+    for i, H in enumerate(line_):
+        xs = lines.v_at((H.cy + bot) / 2.0, -INF, INF)
+        cl = max([x for x in xs if x <= H.cx], default=None)
+        cr = min([x for x in xs if x >= H.cx], default=None)
+        if cl is None or cr is None:
+            lo_ = (line_[i - 1].cx + H.cx) / 2.0 if i else H.x0 - h
+            hi_ = (line_[i + 1].cx + H.cx) / 2.0 if i + 1 < len(line_) else H.x1 + h
+            cl, cr = lo_, hi_
+        V = [t for t in T if t not in heads and cl < t.cx < cr and H.cy + h * 0.3 < t.cy < bot]
+        if len(V) != 1:
+            it.head_qty_issue = f"층별 표 '{H.text.strip()}' 열 아래 값이 {len(V)}개 ({where})"
+            return
+        m = HEAD_VAL_RE.match(V[0].text.strip())
+        if not m:
+            it.head_qty_issue = f"층별 표 '{H.text.strip()}' 열 값 '{V[0].text.strip()}' 를 숫자로 못 읽음 ({where})"
+            return
+        raw[H.text.strip()] = V[0].text.strip()
+        vals.append(int(m.group(1)) if m.group(1) else 0)
+    if not re.fullmatch(r"\d{1,4}", raw[line_[-1].text.strip()]):
+        it.head_qty_issue = f"층별 표 TOTAL 값이 숫자가 아님 ({where})"
+        return
+    if sum(vals[:-1]) != vals[-1]:
+        it.head_qty_issue = f"층별 표의 층 값 합 {sum(vals[:-1])} ≠ TOTAL {vals[-1]} ({where})"
+        return
+    it.head_qty = {"total": vals[-1], "floors": dict(zip(keys, vals[:-1])), "raw": raw, "where": where, "box": box}
+
+
+def _loc_row(it, sheet, lines, h, y_next):
+    """v35: 층별 표를 읽은 부호의 '위치' 행 그 부호 칸 글(교차검증의 확인 위치용). 없으면 ''."""
+    labs = [t for t in sheet.texts if t.angle == 0 and re.sub(r"\s", "", t.text or "") in ("위치", "위치및개소", "설치위치")
+            and t.x1 <= it.tag_box[0] + lines.tol]
+    if not labs:
+        return ""
+    from types import SimpleNamespace
+    tb = it.tag_box
+    tt = SimpleNamespace(cx=(tb[0] + tb[2]) / 2.0, cy=tb[3])
+    txt, st = _hw_row(lines, sheet, (None, None, None, tt), labs, y_next, h)
+    return (txt or "").strip()
+
+
+def _h_rules_all(lines, y_lo, y_hi, xa, xb):
+    """y_lo < y < y_hi 에서 [xa, xb] 를 한 줄로 덮는 가로 괘선(같은 높이 조각은 이어 붙임)의 y 목록 (오름차순, 모두)."""
+    groups = {}
+    for y, a, b in lines.h:
+        if y_lo < y < y_hi:
+            groups.setdefault(round(y / (lines.tol * 2)), []).append((a, b, y))
+    out = []
+    for lst in groups.values():
+        lst.sort()
+        ca = cb = None
+        ok = False
+        for a, b, _ in lst:
+            if cb is None or a > cb + lines.tol * 2:
+                if cb is not None and ca <= xa + lines.tol and cb >= xb - lines.tol:
+                    ok = True
+                ca, cb = a, b
+            else:
+                cb = max(cb, b)
+        if cb is not None and ca <= xa + lines.tol and cb >= xb - lines.tol:
+            ok = True
+        if ok:
+            out.append(sum(y for _, _, y in lst) / len(lst))
+    return sorted(out)
+
+
+def _tbox(tg):
+    """태그(번호 위 / 종류 아래)의 글자 상자 (x0, y0, x1, y1). y 는 아래로 증가."""
+    return (min(tg[3].x0, tg[4].x0), min(tg[3].y0, tg[4].y0), max(tg[3].x1, tg[4].x1), max(tg[3].y1, tg[4].y1))
+
+
+def _related_code(a, b):
+    """이미 뜻을 아는 부호 관계: 같은 종류이고 한쪽이 다른 쪽의 가지 번호(AW-2 / AW-2-1)거나 접미 글자만 다름(FSD-07 / FSD-07a)."""
+    ta, na = a.split("-", 1) if "-" in a else (a, "")
+    tb, nb = b.split("-", 1) if "-" in b else (b, "")
+    if ta != tb:
+        return False
+    base = lambda n: re.sub(r"[A-Za-z']+$", "", n.split("-")[0]).lstrip("0")
+    return base(na) == base(nb)
+
+
+def _ref_tags_in_cells(tags, cells, rows, lines, sheet, h, protected):
+    """v33 REF_IN_FIG: 그림 칸 속 참조 부호 찾기 (검토자 검토 A).
+    칸 C 의 주인 T: C 가 T 의 그림 칸(T 바로 옆 3h 안에 붙음)이고, T 의 반대쪽 4h 안에 표 괘선(양 옆벽에 닿는 가로선)이 있으며,
+    C 밖 바로 옆(8h 안, C 의 가로 범위)에 T 칸의 개수 글('N개소')이 있다. 같은 칸에 붙은 주인 후보가 둘 이상이면 판단하지 않는다.
+    C 안에 통째로 들어 있는 다른 부호 o 는, 독립된 머리·개소의 근거가 하나도 없을 때만 뺀다:
+      같은 줄(1.5h)에 C 밖의 부호가 있음 / o 바로 옆에 C 밖으로 나가는 자기 칸이 있음 / o 옆 3h 안에 개수 글 / 어디든 'N개소 (번호/종류)' 에 o 가 적힘 /
+      o 가 T 와 같은 가로 자리(2h)에 있음(다음 줄 머리 부호일 수 있음) / 이미 뜻을 아는 관계(P1 그림 부호·접미 부호·가지 번호) / 묶음 태그의 칸.
+    반환: (뺄 태그 id 집합, {id(주인 태그): [뺀 부호]})"""
+    tol = lines.tol
+    pair_codes = {normalize_code(m.group(3), re.sub(r"\s", "", m.group(2)))
+                  for t in sheet.texts if t.angle == 0 for m in PAIR_RE.finditer(t.text)}
+    qty_txt = [t for t in sheet.texts if t.angle == 0 and QTY_RE.search(t.text) and not HARDWARE_RE.search(t.text)]
+
+    def adjacent(tb, c, dirn):
+        return (-tol * 2 <= c[1] - tb[3] <= h * 3) if dirn == "below" else (-tol * 2 <= tb[1] - c[3] <= h * 3)
+
+    def inside(tb, c):
+        return c[0] + tol < tb[0] and tb[2] < c[2] - tol and c[1] + tol < tb[1] and tb[3] < c[3] - tol
+
+    owners = {}                      # 칸(반올림 좌표) → [(T, C, dirn)]
+    for T in tags:
+        if re.search(r"[,/]", T[4].text):
+            continue                 # 묶음 태그('20/21') 칸 안의 개별 그림 태그는 크기의 근거다
+        tb = _tbox(T)
+        for dirn in ("above", "below"):
+            c = (cells.get(id(T), {}).get(dirn) or (None, 0))[0]
+            if not c or not (c[0] - tol <= T[3].cx <= c[2] + tol) or not adjacent(tb, c, dirn):
+                continue
+            far = lines.h_full(c[0], c[2], tb[1] - h * 4, tb[1] + tol, touch=True) if dirn == "below" else \
+                lines.h_full(c[0], c[2], tb[3] - tol, tb[3] + h * 4, touch=True)
+            if not far:
+                continue             # 머리 부호 줄을 막는 표 괘선이 없다: 표의 머리 칸인지 모른다
+            if dirn == "below":
+                q = [t for t in qty_txt if c[0] <= t.cx <= c[2] and c[3] < t.cy <= c[3] + h * 8]
+            else:
+                q = [t for t in qty_txt if c[0] <= t.cx <= c[2] and (c[1] - h * 8 <= t.cy < c[1] or tb[3] < t.cy <= tb[3] + h * 8)]
+            if not q:
+                continue             # 이 칸에 이어진 개수 글이 없다
+            owners.setdefault(tuple(round(v / tol) for v in c), []).append((T, c, dirn))
+    drop, info = set(), {}
+    for key, lst in owners.items():
+        if len({T[0] for T, _, _ in lst}) != 1:
+            continue                 # 한 칸에 주인 후보가 여럿: 가리지 못함
+        T, c, dirn = lst[0]
+        for o in tags:
+            if o is T or o[0] == T[0] or id(o) in protected or _related_code(o[0], T[0]):
+                continue
+            ob = _tbox(o)
+            if not inside(ob, c):
+                continue
+            if any(m is not o and abs(m[3].cy - o[3].cy) <= h * 1.5 and not inside(_tbox(m), c) for m in tags):
+                continue             # 같은 줄에 칸 밖 부호: 머리 부호 줄일 수 있다
+            if abs(ob[0] - _tbox(T)[0]) <= h * 2:
+                continue             # 주인과 같은 가로 자리: 행 괘선이 빠진 다음 줄 머리 부호일 수 있다
+            own = False
+            for d2 in ("above", "below"):
+                c2 = (cells.get(id(o), {}).get(d2) or (None, 0))[0]
+                if c2 and adjacent(ob, c2, d2) and not (c2[0] >= c[0] - tol and c2[2] <= c[2] + tol and c2[1] >= c[1] - tol and c2[3] <= c[3] + tol):
+                    own = True       # 칸 밖으로 나가는 자기 그림 칸
+            if own or o[0] in pair_codes:
+                continue
+            if any(ob[0] - h * 3 <= t.cx <= ob[2] + h * 3 and ob[1] - h * 3 <= t.cy <= ob[3] + h * 3 for t in qty_txt):
+                continue             # 바로 옆에 개수 글: 자기 개소일 수 있다
+            drop.add(id(o))
+            info.setdefault(id(T), []).append(o[0])
+    return drop, info
+
+
+def _qty_row_fill(sheet, tags, items, lines, h, used_q):
+    """v33 QTY_ROW_FILL (검토자 검토 B): 개수가 빈 부호만, 개소 글에서 출발해 채운다.
+    'N개소' 글(단순 글, 아직 아무 부호도 쓰지 않음) q 가 표 왼쪽 행 이름에 '개소' 가 든 행(위·아래 가로 괘선 사이)에 있고,
+    그 행에서 q 를 둘러싼 칸(세로 괘선 사이) 위의 가장 가까운 부호 줄(사이에 다른 개소 행 이름 없음)에 그 칸의 머리 부호가 꼭 하나이며,
+    그 칸에 남은 개소 글이 q 하나뿐일 때만 서로 대응한다고 본다. 칸 오른쪽 괘선이 없으면 행 위·아래 괘선과 바로 아래 행 괘선이
+    q 너머로 한 줄로 이어지고 오른쪽 끝이 같을 때(표의 오른쪽 끝)만 인정한다. 근거가 없거나 후보가 여럿이면 비워 둔다."""
+    tol = lines.tol
+    INF = float("inf")
+    min_x0 = min(t[3].x0 for t in tags)
+    labels = [t for t in sheet.texts if t.angle == 0 and t.x1 <= min_x0 + tol and "개소" in re.sub(r"\s", "", t.text) and not QTY_RE.search(t.text)]
+    if not labels:
+        return
+    by_box = {}
+    for it in items:
+        if getattr(it, "tag_box", None):
+            by_box.setdefault(tuple(it.tag_box), []).append(it)
+    cand = [t for t in sheet.texts if t.angle == 0 and id(t) not in used_q and SIMPLE_QTY_RE.match(t.text)]
+
+    def run_end(yy, x):
+        """높이 yy 의 가로선 조각을 이어 붙였을 때 x 를 지나는 줄의 오른쪽 끝 (없으면 None)."""
+        segs = sorted((a, b) for y, a, b in lines.h if abs(y - yy) <= tol * 2)
+        ca = cb = None
+        for a, b in segs + [(INF, INF)]:
+            if cb is None or a > cb + tol * 2:
+                if cb is not None and ca - tol <= x <= cb + tol:
+                    return cb
+                ca, cb = a, b
+            else:
+                cb = max(cb, b)
+        return None
+
+    props = []
+    for q in cand:
+        ys = [y for y, a, b in lines.h if a - tol <= q.cx <= b + tol]
+        up = [y for y in ys if q.cy - h * 4 < y < q.cy - tol]
+        dn = [y for y in ys if q.cy + tol < y < q.cy + h * 4]
+        if not up or not dn:
+            continue
+        ry0, ry1 = max(up), min(dn)
+        if not any(ry0 < lb.cy < ry1 for lb in labels):
+            continue                  # '위치및 개소' 행이 아니다
+        xs = lines.v_at((ry0 + ry1) / 2, -INF, INF)
+        xl = max([x for x in xs if x < q.cx], default=None)
+        xr = min([x for x in xs if x > q.cx], default=None)
+        if xl is None:
+            continue
+        opened = xr is None
+        if opened:
+            nxt = [y for y in ys if y > ry1 + tol]
+            ends = [run_end(yy, q.cx) for yy in (ry0, ry1, min(nxt) if nxt else None) if yy is not None]
+            if len(ends) < 3 or any(e is None for e in ends) or max(ends) - min(ends) > tol * 4 or min(ends) < q.x1:
+                continue
+            xr = min(ends)
+        above = [tg for tg in tags if tg[3].cy < ry0]
+        if not above:
+            continue
+        hy = max(tg[3].cy for tg in above)
+        if any(hy < lb.cy < ry0 for lb in labels):
+            continue                  # 가장 가까운 부호 줄과 이 행 사이에 다른 개소 행: 같은 표 구역이 아니다
+        heads = [tg for tg in above if abs(tg[3].cy - hy) <= h * 1.5 and xl < tg[3].cx < xr]
+        if len(heads) != 1 or len({tg[0] for tg in heads}) != 1:
+            continue
+        H = heads[0]
+        if re.search(r"[,/]", H[4].text):
+            continue
+        if any(u is not q and ry0 < u.cy < ry1 and xl < u.cx < xr and QTY_RE.search(u.text) for u in sheet.texts if u.angle == 0):
+            continue                  # 그 칸에 개수 글이 하나가 아니다
+        its = by_box.get((min(H[3].x0, H[4].x0), H[4].y0, max(H[3].x1, H[4].x1), H[3].y1), [])
+        if len(its) != 1:
+            continue
+        it = its[0]
+        if it.qty is not None or getattr(it, "qty_joint", None):
+            continue
+        props.append((it, q, opened))
+    for it, q, opened in props:
+        if sum(1 for o, _, _ in props if o is it) != 1 or sum(1 for _, u, _ in props if u is q) != 1:
+            continue
+        it.qty = float(SIMPLE_QTY_RE.match(q.text).group(1))
+        used_q.add(id(q))
+        it.notes.append(f"개수: '위치및 개소' 행의 한 칸에 머리 부호 {it.code} 하나와 남은 개소 글 '{q.text.strip()}' 하나만 있어 그 값을 씀"
+                        + (" (칸 오른쪽 세로 괘선 없음: 행 괘선이 표 오른쪽 끝까지 이어짐, 확인)" if opened else ""))
+
 
 def _unstack(texts):
     """같은 글자가 정확히 같은 자리에 두 번 그려진 것(복사가 겹친 것)은 하나로 본다. 자리가 글자 높이의 1/10 안에서 같을 때만."""
@@ -169,8 +1154,34 @@ LEVEL_RE = re.compile(r"(?:\d{1,2}\s*층|옥탑|지붕|PH|RF|B\s*\d)\s*(?:층)?\
 CHAIN_LINE_TOL = 60       # 이 안에서 어긋난 치수선은 같은 줄로 본다 (나란한 두 치수선은 보통 수백 mm 떨어져 있다)
 
 
-def chain_sums(ds):
-    """치수선별(가로치수는 ty, 세로치수는 치수선 x 가 같은 것끼리) 끝과 끝이 이어진 치수들의 합 목록 (예: 6,960+170+9,500)."""
+SHOWN_DIM = True     # v33 (검토자 C): 고른 치수의 길이는 도면에 보이는 숫자(dxf_source 'disp')로 더한다. 어느 치수를 고를지는 측정값으로 정한다
+
+
+def _shown(d):
+    """치수 d 의 길이로 쓸 값: 덮어쓰지 않은 치수가 도면에 보여 주는 숫자(측정 999.66 → '1000')가 확인되면 그 값, 아니면 측정값(또는 덮어쓴 글자)."""
+    v = d.get("disp") if SHOWN_DIM else None
+    return d["val"] if v is None else v
+
+
+def _chain_pieces(mem):
+    """치수 사슬(여러 조각을 더하는 것)에서 더할 조각 값들. 보이는 숫자로 더하는 것은 아래를 모두 만족할 때만, 아니면 측정값(덮어쓴 글자 포함) 그대로:
+    - 모든 조각의 보이는 숫자를 읽었다 (읽은 것·못 읽은 것이 섞이면 측정값)
+    - 측정값 합이 mm 정수가 아니다. 측정값 합이 정수면 그림이 정확히 그려진 것이고, 보이는 숫자 합의 차이는
+      나눠 그린 조각의 반올림이 쌓인 것이다 (R현장2021 AW-12: 683.333×6 = 4,100 을 '683'×6 = 4,098 로 더하면 14,798)
+    - 보이는 숫자 합과 측정값 합의 차이가 반올림 범위(조각 수 × 0.5mm) 안이다"""
+    vals = [d["val"] for d in mem]
+    if not SHOWN_DIM or len(mem) < 2 or any(d.get("disp") is None for d in mem):
+        return [_shown(d) for d in mem] if len(mem) < 2 else vals
+    tot = sum(vals)
+    shown = [d["disp"] for d in mem]
+    if abs(tot - round(tot)) < 0.01 or abs(sum(shown) - tot) > 0.5 * len(mem) + 1e-6:
+        return vals
+    return shown
+
+
+def chain_sums(ds, members=False):
+    """치수선별(가로치수는 ty, 세로치수는 치수선 x 가 같은 것끼리) 끝과 끝이 이어진 치수들의 합 목록 (예: 6,960+170+9,500).
+    members=True 면 [(측정값 합, 그 사슬의 치수 목록)] (v33: 고른 사슬의 보이는 숫자 합을 내려고)."""
     if not ds:
         return []
     # 같은 치수선: 치수선 위치가 CHAIN_LINE_TOL(mm) 안에서 이어지는 것끼리 (손으로 이어 그리다 수십 mm 어긋난 줄도 한 줄.
@@ -193,14 +1204,18 @@ def chain_sums(ds):
         tol = max(max(d["val"] for d in lst) * 0.003, 3)
         gap = max(tol, CHAIN_GAP_MM)          # 나란한 두 틀 사이 이음매(≤120mm)는 이어진 것으로 본다
         cur, end, best = 0.0, None, 0.0
+        ch, best_ch = [], []
         for d in lst:
             if end is not None and -tol <= d["span"][0] - end <= gap:
                 cur += d["val"]
+                ch = ch + [d]
             else:
                 cur = d["val"]
+                ch = [d]
             end = d["span"][1]
-            best = max(best, cur)
-        out.append(best)
+            if cur > best:
+                best, best_ch = cur, ch
+        out.append((best, best_ch) if members else best)
     return out
 
 
@@ -221,10 +1236,11 @@ def _chain_or_max(ds, cur, tol):
     side = (lambda d: d.get("py", d["ty"])) if dmax["o"] == "h" else (lambda d: d.get("px", d["tx"]))
     near = max(dmax["val"] * 0.25, tol * 10)
     same = [d for d in ds if d["o"] == dmax["o"] and abs(side(d) - side(dmax)) <= near]
-    sums = chain_sums(same)
-    ch = max(sums) if sums else 0
-    if ch > cur + tol:
-        return int(round(ch)), ch
+    sums = chain_sums(same, members=True)
+    ch, mem = max(sums, key=lambda x: x[0]) if sums else (0, [])
+    if ch > int(round(dmax["val"])) + tol:          # 고르기는 측정값으로 (v33: cur 가 보이는 숫자여도 판단은 v32 와 같게, cur = 반올림한 최대 측정값)
+        shown = sum(_chain_pieces(mem))
+        return int(round(shown)), shown
     return cur, None
 
 
@@ -264,7 +1280,7 @@ def development_width(dims, h):
                     segs[-1] = d
                 continue
             segs.append(d)
-        rows.append([round(d["val"]) for d in segs])
+        rows.append([round(v) for v in _chain_pieces(segs)])
     return sum(sum(r) for r in rows), rows
 
 
@@ -334,7 +1350,7 @@ def size_from_dims(dims, is_door, lines=None):
         small = [d for d in hs if d["val"] <= MARGIN_MAX]
         br = [d for d in big if any(_abut(s["span"][1], d["span"][0], tol) for s in small)
               and any(_abut(s["span"][0], d["span"][1], tol) for s in small)]
-        w = int(round(max(d["val"] for d in (br or big))))
+        w = int(round(_shown(max(br or big, key=lambda d: d["val"]))))
         if not br:
             w2, ch = _chain_or_max(hs, w, tol)
             if ch:
@@ -352,7 +1368,7 @@ def size_from_dims(dims, is_door, lines=None):
                        lines.v_coverage(max(x_hi - e, x_lo), x_hi, d["span"][0], d["span"][1]))) for d in vb]
         good = [d for d, c in cov if c >= 0.85]
         if good:
-            h = int(round(max(d["val"] for d in good)))
+            h = int(round(_shown(max(good, key=lambda d: d["val"]))))
             if len(good) < len(vb) and max(d["val"] for d in vb) > h:
                 notes.append("창틀 선이 없는 구간(창대·벽)의 치수는 제외하고 높이 산정")
             h2, ch = _chain_or_max(good, h, max(h * 0.003, 2))
@@ -394,10 +1410,10 @@ def size_from_dims(dims, is_door, lines=None):
                     if cur and near and sum(_gaps(near)) < sum(_gaps(cur[0])) - 30 and h - near["val"] > 30:
                         g = _gaps(near)
                         notes.append(f"창틀 선은 {near['val'] - sum(g):.0f} 구간만 덮는데 맞는 치수가 없음: 가장 가까운 치수 {near['val']:.0f} 를 씀 (틈 {g[0]:.0f}/{g[1]:.0f}) → 높이 확인")
-                        h = int(round(near["val"]))
+                        h = int(round(_shown(near)))
             # 차이가 200 미만이면 바꾸지 않는다(H현장 CW-3: 32,100 과 32,000 — 사람이 읽은 값은 32,100)
             if fit and abs(fit[0]["val"] - h) >= 200:
-                hv = int(round(fit[0]["val"]))
+                hv = int(round(_shown(fit[0])))
                 notes = [n for n in notes if "이어진 세로 치수 합" not in n]
                 notes.append(f"창틀 위·아래 끝에 맞는 치수 {hv} 를 높이로 씀 (층 바닥선까지 잰 {h} 는 창틀 밖 구간 포함)")
                 h = hv
@@ -411,7 +1427,7 @@ def size_from_dims(dims, is_door, lines=None):
             if off and len(off) < len(vb):
                 cand = off
                 notes.append("바닥(FL)에 닿는 치수(창대/전체높이)는 제외하고 창 높이 산정")
-        h = int(round(max(d["val"] for d in cand)))
+        h = int(round(_shown(max(cand, key=lambda d: d["val"]))))
     return w, h, notes
 
 
@@ -518,7 +1534,7 @@ def _rotated(sheet):
     for d in getattr(sheet, "dims", None) or []:
         a, b = d["span"]
         r.dims.append({"o": "v" if d["o"] == "h" else "h", "val": d["val"], "span": (a, b) if d["o"] == "h" else (-b, -a),
-                       "tx": -d["ty"], "ty": d["tx"], "px": -d.get("py", d["ty"]), "py": d.get("px", d["tx"])})
+                       "tx": -d["ty"], "ty": d["tx"], "px": -d.get("py", d["ty"]), "py": d.get("px", d["tx"]), "disp": d.get("disp")})
     x0, y0, x1, y1 = getattr(sheet, "bounds", (0, 0, sheet.width, sheet.height))
     r.bounds = (-y1, x0, -y0, x1)
     r.width, r.height = sheet.height, sheet.width
@@ -631,6 +1647,31 @@ def _parse_tag_schedule(sheet):
     tags = find_tags(sheet)
     if not tags:
         return _table_rows(sheet, set(), 1)
+    # v28 P1: 그림 밑(옆) 부호 양식. 확인된 그림 부호는 줄 간격(pitch) 계산과 별도 창호 줄 만들기에서 뺀다 (가짜 'AW-2-3(2)' 방지)
+    fig_of, nocomb = {}, set()
+    if P1_FIG and sheet.segments:
+        from .cells import Lines
+        h0 = statistics.median([t[3].y1 - t[3].y0 for t in tags])
+        lines0 = Lines(sheet.segments, tol=h0 * 0.15)
+        fig_of, fig_ids = _figure_tags(tags, lines0, h0)
+        if fig_of:
+            tags = [t for t in tags if id(t) not in fig_ids]
+            # 한 표 칸(양옆 세로 괘선 사이)에 서로 다른 그림 부호가 2종 이상이면 그 칸의 머리 부호는 칸 전체 조각 더하기·옆 부호 크기 빌리기를 하지 않는다
+            cells_ = {}
+            for tg in tags:
+                if id(tg) not in fig_of:
+                    continue
+                by_ = fig_of[id(tg)][0][1]
+                xs_ = _v_rules(lines0, tg[3].cy, by_ + h0 * 2, -float("inf"), float("inf"))
+                xl_ = max([x for x in xs_ if x <= tg[3].cx], default=None)
+                xr_ = min([x for x in xs_ if x >= tg[3].cx], default=None)
+                cells_.setdefault((round(tg[3].cy / (h0 * 1.5)), xl_, xr_), []).append(tg)
+            for (ry_, xl_, xr_), hs_ in cells_.items():
+                if len({t[0] for t in hs_}) >= 2 and xl_ is not None and xr_ is not None:
+                    for tg in tags:
+                        if abs(tg[3].cy - hs_[0][3].cy) <= h0 * 1.5 and xl_ < tg[3].cx < xr_:
+                            nocomb.add(id(tg))
+    hw_labels = []
     # 한 그림을 같이 쓰는 덩어리 글자 부호가 위아래로 붙은 양식(FSD-07 바로 아래 FSD-07a): 번호가 같은 것끼리만 묶어
     # 접미 글자 없는 쪽을 그림 태그로 쓰고, 나머지는 끝에서 같은 크기(+'(07a : 600)' 같은 단서)로 덧붙인다
     stacked = []
@@ -653,19 +1694,6 @@ def _parse_tag_schedule(sheet):
         stacked = [(next(t for t in tags if t[0] == a[0]), b) for a, b in stacked]
     h = statistics.median([t[3].y1 - t[3].y0 for t in tags])
     x0, y0, x1, y1 = getattr(sheet, "bounds", (0, 0, sheet.width, sheet.height))
-    # 같은 줄 태그끼리 묶기
-    rows = []
-    for tg in sorted(tags, key=lambda t: t[3].cy):
-        for r in rows:
-            if abs(r[0] - tg[3].cy) <= h * 1.5:
-                r[1].append(tg)
-                break
-        else:
-            rows.append([tg[3].cy, [tg]])
-    row_y = [r[0] for r in rows]
-    pitch = statistics.median([b - a for a, b in zip(row_y, row_y[1:])]) if len(row_y) > 1 else (y1 - y0) * 0.6
-    xs_all = sorted(t[3].cx for t in tags)
-    col_w = statistics.median([b - a for a, b in zip(xs_all, xs_all[1:]) if b - a > h * 5] or [(x1 - x0) / 4])
 
     def col_bounds(tg, row):
         same = sorted(t[3].x0 for t in row[1])
@@ -677,37 +1705,66 @@ def _parse_tag_schedule(sheet):
     def dims_in(left, right, top, bottom):
         return [t for t in sheet.texts if left <= t.cx <= right and top <= t.cy <= bottom and NUM_RE.match(t.text)]
 
-    lines = None
-    cells = {}
-    if sheet.segments:
-        from .cells import Lines, shape_cell
-        lines = Lines(sheet.segments, tol=h * 0.15)
-        votes = {"above": 0, "below": 0}
-        for tg in tags:
-            tb = (min(tg[3].x0, tg[4].x0), tg[4].y0, max(tg[3].x1, tg[4].x1), tg[3].y1)
-            got = {}
-            for dirn in ("above", "below"):
-                c = shape_cell(lines, tb, dirn, h, x0, x1, y0, y1)
-                nd = 0
-                if c:
-                    nd = sum(1 for t in sheet.texts if c[0] <= t.cx <= c[2] and c[1] <= t.cy <= c[3] and NUM_RE.match(t.text))
-                    # 칸의 반대쪽 가장자리에 다른 태그가 붙어 있으면 그 부호의 그림 칸이다 (옆 줄 부호의 칸을 집어오지 않도록)
-                    far = c[1] if tg[3].cy > c[3] else c[3]
-                    near = max(h * 1.5, min(pitch * FAR_PITCH, h * 8)) if FAR_PITCH else h * 1.5
-                    if any(o is not tg and c[0] - h * FAR_X <= o[3].cx <= c[2] + h * FAR_X and abs(o[3].cy - far) <= near
-                           and not (c[1] <= o[3].cy <= c[3]) for o in tags):
-                        c, nd = None, 0
-                    # 태그가 칸의 오른쪽 끝(85% 밖)에 있으면 옆 열의 넓은 칸(자동문 등)이 이쪽까지 걸친 것 → 내 칸이 아니다
-                    elif RIGHT_EDGE and (c[2] - c[0]) > h * 12 and tg[3].cx > c[0] + RIGHT_EDGE * (c[2] - c[0]):
-                        c, nd = None, 0
-                got[dirn] = (c, nd)
-            cells[id(tg)] = got
-            a, b = got["above"][1] > 0, got["below"][1] > 0
-            if a and not b:
-                votes["above"] += 1
-            elif b and not a:
-                votes["below"] += 1
-        cell_layout = "above" if votes["above"] >= votes["below"] else "below"
+    # v33 REF_IN_FIG: 그림 칸 속 참조 부호를 뺐으면 남은 부호로 줄·줄 간격·열 폭·칸 후보·방향 투표를 처음부터 다시 계산한다(검토자 A-3)
+    protected = set(fig_of) | {id(t) for t in tags if t[0] in {a[0] for a, _ in stacked}}
+    ref_info = {}
+    for _pass in range(2):
+        # 같은 줄 태그끼리 묶기
+        rows = []
+        for tg in sorted(tags, key=lambda t: t[3].cy):
+            for r in rows:
+                if abs(r[0] - tg[3].cy) <= h * 1.5:
+                    r[1].append(tg)
+                    break
+            else:
+                rows.append([tg[3].cy, [tg]])
+        row_y = [r[0] for r in rows]
+        pitch = statistics.median([b - a for a, b in zip(row_y, row_y[1:])]) if len(row_y) > 1 else (y1 - y0) * 0.6
+        xs_all = sorted(t[3].cx for t in tags)
+        col_w = statistics.median([b - a for a, b in zip(xs_all, xs_all[1:]) if b - a > h * 5] or [(x1 - x0) / 4])
+
+        lines = None
+        cells = {}
+        if sheet.segments:
+            from .cells import Lines, shape_cell
+            lines = Lines(sheet.segments, tol=h * 0.15)
+            if P3_HWROW:
+                # 표 왼쪽(모든 부호 글자보다 왼쪽)에 적힌 '부속 철물' 행 이름
+                min_x0 = min(t[3].x0 for t in tags)
+                hw_labels = [t for t in sheet.texts if t.angle == 0 and HWROW_RE.match(re.sub(r"\s", "", t.text)) and t.x1 <= min_x0 + lines.tol]
+            votes = {"above": 0, "below": 0}
+            for tg in tags:
+                tb = (min(tg[3].x0, tg[4].x0), tg[4].y0, max(tg[3].x1, tg[4].x1), tg[3].y1)
+                got = {}
+                for dirn in ("above", "below"):
+                    c = shape_cell(lines, tb, dirn, h, x0, x1, y0, y1)
+                    nd = 0
+                    if c:
+                        nd = sum(1 for t in sheet.texts if c[0] <= t.cx <= c[2] and c[1] <= t.cy <= c[3] and NUM_RE.match(t.text))
+                        # 칸의 반대쪽 가장자리에 다른 태그가 붙어 있으면 그 부호의 그림 칸이다 (옆 줄 부호의 칸을 집어오지 않도록)
+                        far = c[1] if tg[3].cy > c[3] else c[3]
+                        near = max(h * 1.5, min(pitch * FAR_PITCH, h * 8)) if FAR_PITCH else h * 1.5
+                        if any(o is not tg and c[0] - h * FAR_X <= o[3].cx <= c[2] + h * FAR_X and abs(o[3].cy - far) <= near
+                               and not (c[1] <= o[3].cy <= c[3]) for o in tags):
+                            c, nd = None, 0
+                        # 태그가 칸의 오른쪽 끝(85% 밖)에 있으면 옆 열의 넓은 칸(자동문 등)이 이쪽까지 걸친 것 → 내 칸이 아니다
+                        elif RIGHT_EDGE and (c[2] - c[0]) > h * 12 and tg[3].cx > c[0] + RIGHT_EDGE * (c[2] - c[0]):
+                            c, nd = None, 0
+                    got[dirn] = (c, nd)
+                cells[id(tg)] = got
+                a, b = got["above"][1] > 0, got["below"][1] > 0
+                if a and not b:
+                    votes["above"] += 1
+                elif b and not a:
+                    votes["below"] += 1
+            cell_layout = "above" if votes["above"] >= votes["below"] else "below"
+        if _pass == 0 and REF_IN_FIG and cells:
+            drop_, ref_info = _ref_tags_in_cells(tags, cells, rows, lines, sheet, h, protected)
+            if drop_:
+                tags = [t for t in tags if id(t) not in drop_]
+                cells = {}
+                continue
+        break
     # 입면도 위치 판정: 맨 윗줄 태그 위 영역 vs 맨 아랫줄 태그 아래 영역
     top_row, bot_row = rows[0], rows[-1]
     up = sum(len(dims_in(*col_bounds(tg, top_row), top_row[0] - pitch, top_row[0] - h)) for tg in top_row[1])
@@ -717,10 +1774,12 @@ def _parse_tag_schedule(sheet):
         layout = cell_layout
 
     items = []
+    used_q = set()          # v33 QTY_ROW_FILL: 어느 부호의 개수로 이미 읽었거나(P4 쌍 줄은 건너뛴 글 포함) 쓴 개수 글
     sheet_layout = layout
     for ri, row in enumerate(rows):
         for tg in row[1]:
             code, typ, num, tt, nt = tg
+            p1_info, p2_gap, p1_box, p4_pair, qty_t = None, None, None, None, None
             grouped = bool(re.search(r"[,/]", nt.text))      # '1,3' 같은 묶음 태그: 사양 행 표시용, 크기는 안 잼
             # 태그별 방향: 한쪽에만 치수가 든 입면 칸이 있으면 그쪽, 아니면 시트 전체 판정
             got = cells.get(id(tg), {}) if cells else {}
@@ -738,6 +1797,12 @@ def _parse_tag_schedule(sheet):
                 top = tt.cy + h * 1.2
                 bottom = (min(nxt) - h * 1.2) if nxt else min(y1, tt.cy + pitch)
             c = cells.get(id(tg), {}).get(layout, (None, 0))[0] if cells else None
+            lvl_note = None
+            lvl_b0 = (c[3] - lines.tol) if (c and lines is not None) else None
+            if LEVEL_LINE_EXT and c and layout == "below" and lines is not None:
+                # v36: 이 부호의 그림 방향을 정한 뒤 이 칸만 층 레벨 선 너머로 늘린다 (방향 투표·참조 부호 제거는 원래 칸으로 끝난 뒤)
+                c, lvl_note = _level_ext(c, tg, tags, sheet, lines, h, y1,
+                                         max(h * 1.5, min(pitch * FAR_PITCH, h * 8)) if FAR_PITCH else h * 1.5)
             dleft = left
             vright = right + h * 0.5  # 세로 치수선 측정점 x 의 오른쪽 한계 (이웃 부호 경계 바로 너머까지만: 옆 칸 치수 혼입 방지)
             same = [o[3].x0 for o in row[1] if o[3].x0 > tt.x0 + h]
@@ -750,7 +1815,7 @@ def _parse_tag_schedule(sheet):
                     and not any(d["o"] == "h" and c[0] <= d["tx"] <= c[2] and c[1] <= d["ty"] <= c[3] for d in sheet.dims) \
                     and any(d["o"] == "h" and c[2] < d["tx"] <= right and c[1] - h * 4 <= d["ty"] <= c[3] + h * 4 for d in sheet.dims):
                 # 좁은 띠 안에는 세로 치수만 있고 가로 치수는 그 바로 오른쪽(같은 부호 간격 안)에 있을 때만
-                # 칸이 부호 간격의 1/3 도 안 된다: 그림의 창틀 세로선을 칸 벽으로 잘못 본 것(R현장 2021 AW-17: 칸 벽과 창틀 사이 좁은 띠만 잡힘)
+                # 칸이 부호 간격의 1/3 도 안 된다: 그림의 창틀 세로선을 칸 벽으로 잘못 본 것(R현장2021 AW-17: 칸 벽과 창틀 사이 좁은 띠만 잡힘)
                 c = None
             if c and c[3] - c[1] > h * 8:
                 # 가로: 이웃 부호 간격(left,right)과 표 칸의 교집합, 세로: 표 칸
@@ -807,6 +1872,7 @@ def _parse_tag_schedule(sheet):
             w, wc, _ = _pick(_horizontal_chains(region))
             hgt, hc, dropped = _pick(_vertical_chains(region_v), drop_bottom=not is_door)
             dnotes = []
+            lvl_rd = []
             gsplit = None
             if grouped and getattr(sheet, "dims", None):
                 # 묶음 태그('20/21'): 한 칸에 그림이 번호 수만큼 나란히 있으면 왼쪽부터 번호 순서대로 치수를 나눠 준다
@@ -840,6 +1906,7 @@ def _parse_tag_schedule(sheet):
                         return ov >= 0.5 * (b - a) and (gl - 3 * h <= x <= gr or gl - 3 * h <= d["tx"] <= gr)
                     return ov >= 0.5 * (b - a) and dleft - 2 * h <= x <= vright     # 측정점 기준 (글자 위치는 옆 칸 경계에 걸치기도 함)
                 rd = [d for d in sheet.dims if _mine(d)]
+                lvl_rd = rd
                 if rd and not same:
                     # 줄의 마지막 칸: 그림이 표 칸 경계를 넘어 그려진 경우(B현장 AW-15) — 칸 안 치수와 '이어진' 가로 치수만 따라가며 더한다
                     # (옆에 다른 그림이 있어도 그 치수는 끝이 맞닿지 않으므로 섞이지 않음)
@@ -860,9 +1927,23 @@ def _parse_tag_schedule(sheet):
                                     break
                 if rd:
                     dw, dh, dnotes = size_from_dims(rd, is_door, lines)
+                    if P2_WALL and lines is not None and dw and any("이어진 가로 치수 합" in n for n in dnotes):
+                        gap = _wall_gap(rd, dw, lines, top, bottom)
+                        if gap:
+                            p2_gap = gap
+                            pcs, covs = gap["pieces"], gap["cov"]
+                            frames_ = [v for v, c in zip(pcs, covs) if c >= 0.8]
+                            fw = "/".join(f"{v:,}" for v in sorted(set(frames_)))
+                            one = f"한 틀 {fw}×{dh:,}" if dh else f"한 틀 폭 {fw}"
+                            dnotes = [n for n in dnotes if "이어진 가로 치수 합" not in n] + [
+                                f"이어진 가로 치수 {'+'.join(f'{v:,}' for v in pcs)} = {dw:,} 중 가운데 "
+                                + ", ".join(f"{v:,}" for v, c in zip(pcs, covs) if c < 0.3)
+                                + " 구간 아래에 창틀 가로선이 없음(벽·빈 구간) → 합을 폭으로 확정하지 않음(폭 비움). "
+                                + f"{one}, 일람표에 틀 {len(frames_)}개 도시, 1개소의 구성 확인 (확인 필요)"]
+                            dw = None
                     # 전개도(모서리 각도 표시 '90°' 가 있는 긴 진열창): 줄·조각으로 나뉜 총치수를 모두 더한다
-                    if dw and not grouped:
-                        # 이 칸 안에 그려진 치수선·각도 표시만 본다 (옆 칸·윗 칸 것이 섞이면 남의 창을 더하게 된다: R현장 AW-9)
+                    if dw and not grouped and id(tg) not in nocomb:
+                        # 이 칸 안에 그려진 치수선·각도 표시만 본다 (옆 칸·윗 칸 것이 섞이면 남의 창을 더하게 된다: R현장AW-9)
                         dev = development_width([d for d in rd if top <= d["ty"] <= bottom and left <= d["tx"] <= hright], h)
                         corner = any(re.fullmatch(r"\s*\d{2,3}\s*°\s*", t.text) for t in sheet.texts
                                      if left <= t.cx <= hright and top <= t.cy <= bottom)
@@ -884,27 +1965,78 @@ def _parse_tag_schedule(sheet):
                     w, hgt, dropped = dw, dh, False
                     wc = sorted({round(d["val"]) for d in rd if d["o"] == "h" and d["val"] >= MIN_SIZE})
                     hc = sorted({round(d["val"]) for d in rd if d["o"] == "v" and d["val"] >= MIN_SIZE})
+            if id(tg) in fig_of and lines is not None:
+                # v28 P1: 머리 부호 칸이 아니라 그림 밑(옆) 부호가 가리키는 그림 틀의 치수. 한 틀 밑에 부호 둘(AW-2, AW-2-1)이면 둘 다 그 틀.
+                res = [_fig_box(lines, getattr(sheet, "dims", None) or [], fg, by_, h) for fg, by_ in fig_of[id(tg)]]
+                where = {"below": "그림 아래", "right": "그림 오른쪽"}
+                boxes = {tuple(round(v) for v in r["box"]) for r in res if r["box"]}
+                old = f"{w or '-'}×{hgt or '-'}"
+                if len(boxes) == 1 and all(r["box"] for r in res):
+                    r = res[0]
+                    p1_box = r["box"]
+                    w, hgt, dropped = r["W"], r["H"], False
+                    wc, hc = ([w] if w else []), ([hgt] if hgt else [])
+                    bw, bh = r["box"][2] - r["box"][0], r["box"][3] - r["box"][1]
+                    if w and hgt:
+                        dnotes = [f"그림 밑 부호 양식: {where.get(r['kind'], r['kind'])}에 적힌 부호 '{code}' 가 가리키는 그림 틀의 치수 {w:,}×{hgt:,} 사용 "
+                                  f"(머리 부호 칸에서 읽은 값 {old} 대신)"]
+                    else:
+                        dnotes = [f"그림 밑 부호 양식: {where.get(r['kind'], r['kind'])}의 부호 '{code}' 가 가리키는 그림 틀(약 {bw:,.0f}×{bh:,.0f})에 꼭 맞는 "
+                                  f"{'폭' if not w else ''}{'·' if not w and not hgt else ''}{'높이' if not hgt else ''} 치수가 없음 → 크기 확인 필요 (머리 부호 칸 값 {old} 는 쓰지 않음)"]
+                    p1_info = f"{where.get(r['kind'], r['kind'])} 틀 {bw:.0f}×{bh:.0f} → {w}×{hgt}"
+                else:
+                    why = "; ".join(r["why"] for r in res if r["why"]) or f"그림 틀 후보 {len(boxes)}개"
+                    w = hgt = None
+                    wc, hc, dropped = [], [], False
+                    dnotes = [f"그림 밑 부호 양식: 부호 '{code}' 가 가리키는 그림을 하나로 정하지 못함({why}) → 크기 비움, 확인 필요 (머리 부호 칸 값 {old} 는 쓰지 않음)"]
+                    p1_info = f"그림 못 정함: {why}"
             # 수량·사양: 태그 줄 근처 글자 (번호 글자 위로 2.5줄 ~ 종류 글자 아래로 6줄: '위치 및 수량' 행이 번호 위에 있는 양식도 포함)
             lo_y, hi_y = min(tt.cy, nt.cy) - h * 2.5, tt.cy + h * 6
             if layout == "below" and bottom > tt.cy:
                 # 부호 아래에 그림, 그 아래에 명칭/개소·문틀·유리·철물 행이 오는 양식: 그림 칸 아래 ~ 다음 부호 줄 직전까지 본다
-                hi_y = max(hi_y, min(bottom + h * 10, tt.cy + pitch - h * 1.5))
+                # v36: 레벨 선으로 늘린 칸은 사양 글 범위를 늘리기 전 칸 끝 기준으로 둔다(그림 속 레벨 글·치수를 사양으로 끌어오지 않게)
+                hi_y = max(hi_y, min((lvl_b0 if lvl_note else bottom) + h * 10, tt.cy + pitch - h * 1.5))
             band = [t for t in sheet.texts if t.angle == 0 and left <= t.cx <= right + h * 2 and
                     lo_y <= t.cy <= hi_y and t is not tt and t is not nt]
             band.sort(key=lambda t: (round(t.cy / h), t.cx))
             qty = None
             formulas = [m for t in band for m in [QTY_FORMULA_RE.search(t.text)] if m and (m.group(2) or m.group(4) or m.group(5))]
             if formulas:
+                used_q.update(id(t) for t in band if (lambda m: m and (m.group(2) or m.group(4) or m.group(5)))(QTY_FORMULA_RE.search(t.text)))
                 # 층당 개수 × 층수 줄이 여럿이면(층마다 다른 수) 모두 더한다. '='가 있으면 그 합계를 믿는다 (크기 글자 '1,500 X 2,200'은 단위가 없어 제외)
                 qty = float(sum(int(m.group(5)) if m.group(5) else int(m.group(1)) * int(m.group(3)) for m in formulas))
             else:
-                for t in band:
-                    if HARDWARE_RE.search(t.text):
-                        continue              # '플로어 힌지 2조, 손잡이 일식 2개소' 같은 철물 개수는 창호 수량이 아니다
-                    m = QTY_RE.search(t.text)
-                    if m:
-                        qty = float(m.group(1) or m.group(3))
-                        break
+                # v28 P4: 한 줄에 'N개소 (n/TYPE)' 가 여럿이면 쌍으로 읽어 이 부호와 정확히 맞는 쌍만 쓴다 (N현장 '15개소(2/AW) 5개소 (2-1/AW) …').
+                # 그 줄은 아래의 '첫 숫자' 읽기에서 뺀다(맞는 쌍이 없으면 이 부호의 개수는 그 줄에서 읽지 않는다).
+                pair_ids, pair_q = set(), None
+                if P4_PAIR:
+                    for t in sheet.texts:
+                        if t.angle != 0 or id(t) in pair_ids or not (lo_y <= t.cy <= hi_y) or t.x1 < left - h or t.x0 > right + h \
+                                or not PAIR_RE.search(t.text):
+                            continue
+                        line_ = sorted([u for u in sheet.texts if u.angle == 0 and abs(u.cy - t.cy) <= h * 0.6 and PAIR_RE.search(u.text)],
+                                       key=lambda u: u.cx)
+                        pairs = [m for u in line_ for m in PAIR_RE.finditer(u.text)]
+                        if len(pairs) < 2:
+                            continue
+                        pair_ids.update(id(u) for u in line_)
+                        used_q.update(id(u) for u in line_)
+                        mine = [m for m in pairs if normalize_code(m.group(3), re.sub(r"\s", "", m.group(2))) == code]
+                        if len(mine) == 1 and pair_q is None:
+                            pair_q = float(mine[0].group(1))
+                            p4_pair = f"'{mine[0].group(0).strip()}' (한 줄의 쌍 {len(pairs)}개 중)"
+                if pair_q is not None:
+                    qty = pair_q
+                else:
+                    for t in band:
+                        if HARDWARE_RE.search(t.text) or id(t) in pair_ids:
+                            continue              # '플로어 힌지 2조, 손잡이 일식 2개소' 같은 철물 개수는 창호 수량이 아니다
+                        m = QTY_RE.search(t.text)
+                        if m:
+                            qty = float(m.group(1) or m.group(3))
+                            qty_t = t
+                            used_q.add(id(t))
+                            break
             spec = " ".join(t.text for t in band if not QTY_RE.fullmatch(t.text.strip()))
             # 글로 적힌 규격('1900X2100 재료동일' : 다른 부호의 그림을 같이 쓰며 폭만 다름)이 있으면 그림 치수보다 그 글을 믿는다
             written = None
@@ -958,12 +2090,17 @@ def _parse_tag_schedule(sheet):
                     if sq_:
                         # 한 칸에 그림이 둘이면 개소 글도 둘: 태그에 가까운 쪽
                         qty = float(min(sq_, key=lambda x: x[0])[2].group(1))
+                        used_q.add(id(min(sq_, key=lambda x: x[0])[1]))
             size_note = None
             if written and (w, hgt) != (written[0], written[1]):
                 size_note = f"글로 적힌 규격 {written[0]}×{written[1]} 사용 (그림 치수 {w or '-'}×{hgt or '-'}; '{written[2][:30]}')"
                 if w and hgt and (abs(w - written[0]) > 0.05 * written[0] or abs(hgt - written[1]) > 0.05 * written[1]):
                     size_note += " → 글과 그림이 5% 넘게 다름, 확인 필요"
                 w, hgt = written[0], written[1]
+            if lvl_note and hgt and not written and not _frame_span_ok(lines, lvl_rd, hgt):
+                # v36 (검토자 A): 층 레벨 선 너머로 늘린 칸은 층 높이 사슬(바닥~바닥)이 같이 들어온다. 고른 높이의 양 끝이 창틀 양 끝과 맞지 않으면 비운다
+                lvl_note += f" / 고른 높이 {hgt:,} 의 양 끝이 창틀 세로선의 위·아래 끝과 맞지 않음 → 높이 비움, 확인 필요"
+                hgt = None
             it = ScheduleItem(code=code, type=typ, number=num, name="", location="",
                               width=w, height=hgt, qty=qty, frame="", glass="", hardware="",
                               sheet=f"{sheet.title} (도곽 {sheet.index})",
@@ -989,13 +2126,42 @@ def _parse_tag_schedule(sheet):
             it.spec_text = spec[:300]
             it._band = band                       # 개소 행의 맨숫자 보정용 (아래)
             it.layout = layout
-            it.region = (left, top, right, bottom)
+            it.region = p1_box if p1_box else (left, top, right, bottom)
             it.tag_box = (min(tt.x0, nt.x0), nt.y0, max(tt.x1, nt.x1), tt.y1)
             it.region_sheet = sheet
+            # v28 조사·검증용 표시 (P1 그림 부호, P2 벽 구간, P4 개수 쌍, 그림 부호 칸의 조각 더하기·크기 빌리기 막음)
+            it.p1_fig, it.p2_gap, it.p4_pair = p1_info, p2_gap, p4_pair
+            it.p1_nocomb = id(tg) in nocomb
+            if id(tg) in ref_info:
+                rc = Counter(ref_info[id(tg)])
+                it.notes.append("그림 칸 안의 다른 부호 " + ", ".join(f"{k}" + (f"({n}곳)" if n > 1 else "") for k, n in sorted(rc.items()))
+                                + f" 는 그림 속 참조 표시로 보고 일람표 줄에서 뺌 (이 칸은 {code} 의 머리 부호·개소 행에 이어지고, 그 부호에는 따로 머리 줄·개소가 없음)")
+            if p4_pair:
+                it.notes.append(f"개수: 한 줄에 'N개소 (번호/종류)' 쌍이 여럿 → 이 부호의 쌍 {p4_pair} 을 씀")
+            if qty_t is not None and lines is not None:
+                # 개소 글이 적힌 행의 한 칸(그 높이의 양옆 세로 괘선 사이)에 머리 부호가 여럿인데 개소 글이 하나뿐이면 공동 개수일 수 있다(나누지 않고 표시만)
+                xs_r = lines.v_at(qty_t.cy, -float("inf"), float("inf"))
+                xl_r = max([x for x in xs_r if x <= tt.cx], default=None)
+                xr_r = min([x for x in xs_r if x >= tt.cx], default=None)
+                if xl_r is not None and xr_r is not None:
+                    co = sorted({o[0] for o in row[1] if xl_r < o[3].cx < xr_r})
+                    nq = [u for u in sheet.texts if u.angle == 0 and abs(u.cy - qty_t.cy) <= h * 0.6 and xl_r < u.cx < xr_r
+                          and QTY_RE.search(u.text) and not HARDWARE_RE.search(u.text)]
+                    if len(co) >= 2 and len(nq) == 1:
+                        it._joint = (co, qty_t.text.strip())     # 표시는 맨 끝에서 (같은 칸의 다른 부호가 끝까지 개수가 없을 때만)
+            if hw_labels and lines is not None:
+                nxt_rows = [r[0] for r in rows[ri + 1:]]
+                it.hw_row, it.hw_row_status = _hw_row(lines, sheet, tg, hw_labels, min(nxt_rows) if nxt_rows else tt.cy + pitch * 1.5, h)
+                it._hw_ctx = (tg[3], min(nxt_rows) if nxt_rows else tt.cy + pitch * 1.5)   # v35 HW_SPLIT 용 (끝에서 지움)
+            if lines is not None:
+                it._head_ctx = (tg, row)                                                     # v35 HEAD_QTY_TABLE 용 (끝에서 지움)
             if dropped:
                 it.notes.append("맨 아래 치수를 창대 높이로 보고 제외")
+            if lvl_note:
+                it.notes.append(lvl_note)
+                it.level_ext = True
             it.notes += dnotes
-            if w and not hgt and not grouped:
+            if w and not hgt and not grouped and not p1_info and not lvl_note:     # v36: 레벨 선으로 늘린 칸은 비례 추정 안 함(창틀 끝과 맞는 치수를 못 가린 것)
                 # 세로 치수가 없는 칸: 그림(창틀 선)의 가로세로 비례로 높이 추정 (일람표 그림은 축척대로 그려짐)
                 # 칸 경계를 조금 넘는 창틀 선(아래 끝이 칸 선 밖으로 1줄쯤 나간 것)도 포함: x 는 칸 안, y 는 칸과 절반 이상 겹치면
                 segs = [sg for sg in sheet.segments if left <= min(sg[0], sg[2]) and max(sg[0], sg[2]) <= right
@@ -1028,13 +2194,72 @@ def _parse_tag_schedule(sheet):
                     it.width, it.height = it.height, it.width
                     it.width_candidates, it.height_candidates = it.height_candidates, it.width_candidates
                     it.notes.append(f"층 레벨 표기 {len(lv)}개가 가로로 늘어서 있어 90° 눕혀 그린 그림으로 판단 → 폭/높이 교환")
+            if (STEPPED_CW or FRAME_THRU_LEVEL) and lines is not None and not grouped and not p1_box and lvl_rd:
+                reg_ = (left, top, right, bottom)
+                it.fold_marks = sum(1 for t in sheet.texts if left <= t.cx <= right and top <= t.cy <= bottom
+                                    and FOLD_RE.match((t.text or "").strip()))
+                if FRAME_THRU_LEVEL:
+                    ev = _frame_through_level(sheet, lines, lvl_rd, reg_, h)
+                    if ev:
+                        it.multistorey_evidence = ev
+                if STEPPED_CW and it.width:
+                    sb = _stepped_bands(lines, lvl_rd, it.width, reg_, h)
+                    if sb:
+                        it.stepped = sb
+                        bl = " / ".join(f"{v:,}×{hh:,}" if hh else (f"{v:,}×(칸 밖으로 이어짐)" if c_ else f"{v:,}×(창틀 못 읽음)")
+                                        for v, hh, c_ in sb["bands"])
+                        if sb["stepped"] and sb.get("total_h"):
+                            it.notes.append(f"계단 모양 커튼월(띠마다 창틀 높이가 다름): 높이 칸 {it.height or '-'} 은 일부 띠의 높이일 수 있음, "
+                                            f"그림 전체 높이 {sb['total_h']:,}. 띠별 폭×높이 {bl} (띠별 면적 합 {sb['area']:.1f}㎡, 크기 칸 W×H 와 다름) "
+                                            "→ 대표 규격 확인(질문모음 57)")
+                        else:
+                            it.notes.append(f"계단 모양 커튼월일 수 있음: 폭 조각 {bl} — 일부 띠의 창틀이 읽은 칸 밖으로 이어지거나 못 읽음 "
+                                            "→ 일람표 그림에서 띠별 높이 확인(질문모음 57)")
             if grouped and gsplit:
                 it.notes.append(f"묶음 태그({nt.text}): 칸 안 그림을 왼쪽부터 번호 순서로 나눠 치수 산정")
             elif grouped:
                 it.notes.append(f"묶음 태그({nt.text})의 사양 행 - 크기는 개별 그림 태그에서")
-            elif not w or not hgt:
+            elif (not w or not hgt) and not p1_info and not p2_gap:
                 it.notes.append("치수 자동인식 실패")
             items.append(it)
+    # v35 HW_SPLIT / HEAD_QTY_TABLE: 이 장의 부호를 다 읽은 뒤 (병합·겹친 부호 복원 전에 — 그 단계가 고친 칸 글을 옮긴다)
+    if lines is not None:
+        if HW_SPLIT and hw_labels:
+            own = [it for it in items if getattr(it, "_hw_ctx", None) is not None and getattr(it, "tag_box", None)]
+            if own:
+                _hw_resolve(own, sheet, lines, hw_labels, h)
+        if HEAD_QTY_TABLE:
+            row_items = [it for it in items if getattr(it, "tag_box", None)]
+            for it in items:
+                if getattr(it, "_head_ctx", None) is not None and getattr(it, "tag_box", None):
+                    _head_qty_table(it, sheet, lines, h, row_items)
+                    if getattr(it, "head_qty", None) is not None or getattr(it, "head_qty_issue", None):
+                        y_nx = min([o.tag_box[1] for o in row_items if o.tag_box[1] > it.tag_box[3] + h * 2], default=float("inf"))
+                        it.head_loc = _loc_row(it, sheet, lines, h, y_nx)
+            # 주인을 정하지 못한 층별 표(머리 행이 아닌 자리의 표 — L현장 창호일람표-7 오른쪽 아래)가 이 장에 있으면, 표가 없는 부호에 '표 판독 확인'
+            boxes = [it.head_qty["box"] for it in items if getattr(it, "head_qty", None)]
+            loose = [t for t in sheet.texts if t.angle == 0 and HEAD_TOTAL_RE.match(re.sub(r"\s", "", t.text or ""))
+                     and not any(b[0] - h <= t.cx <= b[2] + h and b[1] <= t.cy <= b[3] for b in boxes)
+                     and sum(1 for u in sheet.texts if u.angle == 0 and abs(u.cy - t.cy) <= h * 0.6 and head_floor_key(u.text)) >= 3]
+            if loose:
+                pos = ", ".join(f"x {t.cx:.0f} y {t.cy:.0f}" for t in loose[:3])
+                # v37: 떨어진 표의 TOTAL 값을 보여만 준다(귀속·비교는 하지 않음, 검토자 검토 가절 4)
+                tv = []
+                for t in loose[:3]:
+                    under = sorted((u for u in sheet.texts if u.angle == 0 and abs(u.cx - t.cx) <= h * 1.5 and t.cy + h * 0.5 < u.cy <= t.cy + h * 5
+                                    and re.fullmatch(r"\s*\d{1,4}\s*", u.text or "")), key=lambda u: u.cy)
+                    if under:
+                        tv.append(under[0].text.strip())
+                if tv:
+                    pos += "; 인접 층별표 TOTAL " + ", ".join(tv) + ", 부호 확인"
+                for it in items:
+                    if getattr(it, "tag_box", None) and getattr(it, "head_qty", None) is None and not getattr(it, "head_qty_issue", None):
+                        it.head_qty_issue = (f"이 일람표 장({sheet.title}, 도곽 {sheet.index})에 부호 머리 칸 밖의 층별 수량표가 있어({pos}) "
+                                             "어느 부호의 것인지 정하지 못함")
+    for it in items:
+        for nm in ("_hw_ctx", "_head_ctx"):
+            if hasattr(it, nm):
+                delattr(it, nm)
     # 개소 행에 단위 없이 숫자만 적힌 것('9'): 다른 부호의 '3EA X 4F = 12EA' 같은 수량 글자와 같은 행(y)에 있는 맨숫자를 수량으로
     qty_rows = {round(t.cy / h) for it in items for t in getattr(it, "_band", []) if QTY_FORMULA_RE.search(t.text) and
                 (lambda m: m.group(2) or m.group(4) or m.group(5))(QTY_FORMULA_RE.search(t.text))}
@@ -1044,6 +2269,7 @@ def _parse_tag_schedule(sheet):
             bare = [t for t in band if round(t.cy / h) in qty_rows and re.fullmatch(r"\d{1,3}", t.text.strip())]
             if len(bare) == 1:
                 it.qty = float(bare[0].text)
+                used_q.add(id(bare[0]))
                 it.notes.append(f"개소 행의 숫자 '{bare[0].text}' 를 수량으로 읽음 (단위 표기 없음)")
         if hasattr(it, "_band"):
             del it._band
@@ -1079,6 +2305,14 @@ def _parse_tag_schedule(sheet):
             keep.qty = drop.qty
         if not keep.spec_text and getattr(drop, "spec_text", ""):
             keep.spec_text = drop.spec_text
+        if getattr(keep, "hw_row", None) is None and getattr(drop, "hw_row", None) is not None:
+            keep.hw_row, keep.hw_row_status = drop.hw_row, drop.hw_row_status
+            for nm in ("hw_cell", "hw_split_note"):
+                if hasattr(drop, nm):
+                    setattr(keep, nm, getattr(drop, nm))
+        for nm in ("head_qty", "head_qty_issue", "head_loc"):
+            if getattr(keep, nm, None) is None and getattr(drop, nm, None) is not None:
+                setattr(keep, nm, getattr(drop, nm))
         if keep is it:
             merged[merged.index(prev)] = it
             by[it.code] = it
@@ -1087,11 +2321,13 @@ def _parse_tag_schedule(sheet):
     for it in items:
         if it.width and it.height:
             continue
+        if getattr(it, "p1_fig", None) or getattr(it, "p1_nocomb", False) or getattr(it, "p2_gap", None):
+            continue                          # v28: 그림 밑 부호 칸·벽 구간 확인 칸은 옆 부호 크기를 빌리지 않는다
         tb = getattr(it, "tag_box", None)
         if not tb:
             continue
         cx, cy = (tb[0] + tb[2]) / 2, (tb[1] + tb[3]) / 2
-        near = [o for o in items if o is not it and o.width and o.height and getattr(o, "tag_box", None)
+        near = [o for o in items if o is not it and o.width and o.height and getattr(o, "tag_box", None) and not getattr(o, "p1_nocomb", False)
                 and abs((o.tag_box[1] + o.tag_box[3]) / 2 - cy) < h * 1.5
                 and 0 < abs((o.tag_box[0] + o.tag_box[2]) / 2 - cx) < h * 7]
         if len(near) == 1:
@@ -1112,7 +2348,10 @@ def _parse_tag_schedule(sheet):
     def _line_qty(t, reach):
         c = [(u.cx, m) for u in sheet.texts if u.angle == 0 and u is not t and abs(u.cy - t.cy) <= h * 0.8 and 0 < u.cx - t.cx <= reach
              and not HARDWARE_RE.search(u.text) for m in [QTY_RE.search(u.text)] if m]
-        return float(min(c)[1].group(1) or min(c)[1].group(3)) if c else None
+        if not c:
+            return None
+        used_q.update(id(u) for u in sheet.texts if u.angle == 0 and u is not t and abs(u.cy - t.cy) <= h * 0.8 and u.cx == min(c)[0])
+        return float(min(c)[1].group(1) or min(c)[1].group(3))
 
     for a, b in stacked:
         main = by.get(a[0])
@@ -1126,6 +2365,11 @@ def _parse_tag_schedule(sheet):
                           qty=_line_qty(b[3], col_w), frame="", glass="", hardware="", sheet=main.sheet,
                           width_candidates=list(main.width_candidates), height_candidates=list(main.height_candidates))
         it.spec_text = getattr(main, "spec_text", "")
+        if getattr(main, "hw_row", None) is not None:
+            it.hw_row, it.hw_row_status = main.hw_row, main.hw_row_status
+            for nm in ("hw_cell", "hw_split_note"):
+                if hasattr(main, nm):
+                    setattr(it, nm, getattr(main, nm))
         it.layout, it.region, it.region_sheet = main.layout, main.region, sheet
         it.tag_box = (b[3].x0, b[3].y0, b[3].x1, b[3].y1)
         it.notes.append(f"{main.code} 와 그림을 같이 씀 → 같은 크기로 봄 (확인 필요)")
@@ -1181,4 +2425,19 @@ def _parse_tag_schedule(sheet):
             if q is not None and q != it.qty:
                 it.notes.append(f"옆 표의 개소 {q:g} 사용" + (f" (부호 줄에는 {it.qty:g})" if it.qty is not None else ""))
                 it.qty = q
+    # v28: 같은 칸의 다른 머리 부호들이 끝까지 개수를 못 얻었으면 이 부호의 개수는 칸 전체의 공동 개수일 수 있다 → 표시만 (나누지 않음)
+    for it in items:
+        j = getattr(it, "_joint", None)
+        if j is None:
+            continue
+        del it._joint
+        co, txt = j
+        others = [o for o in items if o.code in co and o is not it]
+        if it.qty is not None and others and all(o.qty is None for o in others):
+            it.qty_joint = co
+            it.notes.append(f"공동 개수일 수 있음: 한 칸에 부호 {', '.join(co)} 가 같이 있고 개소 '{txt}' 는 한 번만 적힘 "
+                            f"→ 부호별로 나눌 근거가 없어 이 부호의 일람표 개수로 쓰지 않음({it.qty:g} 은 칸 전체 값), 확인 필요")
+            it.qty = None          # 공동 개수를 한 부호의 수량으로 내지 않는다 (평면도에서 센 값만 쓴다)
+    if QTY_ROW_FILL and lines is not None:
+        _qty_row_fill(sheet, tags, items, lines, h, used_q)
     return items

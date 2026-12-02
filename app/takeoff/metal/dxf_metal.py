@@ -183,7 +183,8 @@ def analyze_stairs(frame):
         res.append(dict(x=col["x"], flights=flights, H=H, span=span, floor_based=floor_based, riser=r, tread=t,
                         risers=n * flights, slope=slope, k=slope / H, ymin=lo if floor_based else ymin,
                         ymax=hi if floor_based else ymax, coverage=cov, read_flights=len(bs), bands=boxes,
-                        landings=land_list, landing_measured=measured))
+                        landings=land_list, landing_measured=measured,
+                        drawn_flights=flights))         # 단면에 그려진 구간(띠로 읽힌 것 + 높이로 추정한 것). 층 반복 곱하기 전
     return res
 
 
@@ -292,7 +293,8 @@ def _sum_parts(parts):
     return dict(big, H=H, span=sum(r["span"] for r in parts), slope=slope, k=slope / H, flights=flights, read_flights=read,
                 risers=sum(r["risers"] for r in parts), coverage=sum(r["coverage"] * r["H"] for r in parts) / H,
                 floor_based=all(r["floor_based"] for r in parts), bands=[b for r in parts for b in r["bands"]],
-                landings=lands, landing_measured=sum(r["landing_measured"] for r in parts), parts=parts)
+                landings=lands, landing_measured=sum(r["landing_measured"] for r in parts), parts=parts,
+                drawn_flights=sum(r.get("drawn_flights", r["flights"]) for r in parts))
 
 
 def _clip_pieces(frame, r):
@@ -363,12 +365,14 @@ def _union_by_clip(frame, res):
         m = _sum_parts([r for r, _ in lst]) if len(lst) > 1 else dict(lst[0][0], parts=[lst[0][0]])
         k_ = H / max(m["H"], 0.1)
         fl = max(1, round(m["flights"] * k_))
+        # 그려진 구간: 겹쳐 보여 준 부분은 한 번(블록 안 실제로 덮는 높이 union), 사이에 생략된 층은 그려지지 않았으므로 넣지 않는다
+        drawn = min(fl, max(1, round(m.get("drawn_flights", m["flights"]) * min(union / max(m["H"], 0.1), 1.0))))
         lands = list(m["landings"] or [])
         if lands:
             lands = lands[:fl] + [statistics.median(lands)] * max(0, fl - len(lands))
         own = "+".join(f"{r['H']:.1f}" for r, _ in lst)
         m.update(H=H, slope=m["slope"] * k_, flights=fl, risers=round(m["risers"] * k_), landings=lands, hull=stacked,
-                 read_flights=min(m["read_flights"], fl))
+                 read_flights=min(m["read_flights"], fl), drawn_flights=drawn)
         m["k"] = m["slope"] / H
         m["note"] = (f"한 계단을 {len(lst)}구간으로 잘라 늘어놓은 장(블록 '{key[0]}') → 그림 높이 {own}m, 블록 안에서 실제로 덮는 높이 {union:.1f}m"
                      + (f", 사이에 생략된 층까지 {hull:.1f}m" if stacked else ""))
@@ -453,7 +457,8 @@ def _combine(frame, res):
             k_ = span_el / r["H"]
             fl = max(1, round(r["flights"] * k_))
             r = dict(r, H=span_el, slope=r["slope"] * k_, flights=fl, risers=round(r["risers"] * k_),
-                     read_flights=min(r["read_flights"], fl), landings=(r["landings"] or [])[:fl])
+                     read_flights=min(r["read_flights"], fl), landings=(r["landings"] or [])[:fl],
+                     drawn_flights=min(r.get("drawn_flights", fl), fl))
         parts.append(r)
     if len(parts) == 1:
         return parts[0]
@@ -480,42 +485,233 @@ def _frame_stair_name(f):
     return None
 
 
-def _rail_pairs(f):
-    """도곽 안에서 20~50° 기울고 600mm 이상인 선 중 25~95mm 간격으로 나란한 짝(손스침 두 줄). 반환 [(길이, ymin, ymax)]"""
-    import math
-    sl = []
+# ---- 계단판별 난간 선 검사 (v37, 2026-12-01) ----------------------------------------------------------------
+# v36 까지는 도곽 전체에서 '나란한 두 줄 사선'을 모아 계단 경사 길이와 견줬다(_rail_pairs). 그 합에는 계단 밑 마감선·간살도 섞여
+# 100% 를 넘기도 했고(L현장중앙·N현장), 판마다 그려졌는지는 알 수 없었다. 이제는 판(챌판이 읽힌 띠)마다 본다:
+#   1. 판 상자 안 챌판(세로선)의 위 끝을 이어 디딤판 코 선을 맞춘다(기울기 부호 = 오르는 쪽).
+#   2. 판과 같은 쪽으로 기울고(각도 차 6° 안) 판 가로 범위 안에서 코 선 위 450~1,500mm 에 양 끝이 다 드는 선만 난간 후보.
+#      (계단 밑 마감·절단선은 코 선 아래, 수직 간살·디딤판·챌판은 각도, 반대쪽으로 오르는 앞/뒤 판의 난간은 기운 쪽으로 빠진다)
+#   3. (a) 난간 이름 레이어 후보선, (b) 서로 1° 안으로 나란하고 겹치는 구간 양 끝에서 잰 간격이 둘 다 10~95mm 인 두 줄.
+#      덮인 폭은 같은 높이(코 선 위 높이 60mm 안)의 선·짝끼리만 합친다(높이가 다른 짧은 선을 이어 붙이지 않는다).
+#      판 가로 범위의 절반 넘게 덮으면 그 판에서 난간 선 확인. 10mm 는 L현장 잡상세도-12 손스침 F.B-40X12(두 줄 사이 12) 근거.
+#   레이어 이름만으로는 세지 않는다(R현장A-SECT-HRAL 은 계단 절단 지그재그라 2번에서 빠진다).
+#   위 범위(450~1,500, 10~95, 6°, 절반)는 후보를 찾는 범위다. 범위 밖이라고 '안 그려짐'으로 확정하지 않는다.
+# 판 가로 폭 1,200mm 미만(챌판이 몇 단만 읽힌 판)이나 코 선을 못 맞춘 판(앞뒤 판 챌판이 한 띠에 섞임)은 검사하지 않는다.
+RAIL_LAYER_RE = re.compile(r"난\s*간|HAND|RAIL|HRAL|손\s*스\s*침|BALUS", re.I)
+RAIL_H_MM = (450, 1500)       # 디딤판 코 선에서 난간 후보선까지 세로 거리
+RAIL_ANG_TOL = 6.0            # 판 기울기(단높이/단너비)와 선 기울기 차
+RAIL_PAIR_MM = (10, 95)       # 나란한 두 줄 사이 거리(겹친 구간 양 끝에서 각각)
+RAIL_PAIR_ANG = 1.0           # 두 줄 서로의 각도 차
+RAIL_SAME_H = 60              # 같은 높이로 보는 차(코 선 위 높이, mm)
+RAIL_MIN_W = 1200             # 이보다 좁은 판은 검사하지 않음
+RAIL_COVER = 0.5              # 판 가로 범위를 이만큼 넘게 덮으면 확인
+
+
+def _iv_union(ivs):
+    tot, end = 0.0, None
+    for lo, hi in sorted(ivs):
+        if hi <= lo:
+            continue
+        if end is None or lo > end:
+            tot += hi - lo
+            end = hi
+        elif hi > end:
+            tot += hi - end
+            end = hi
+    return tot
+
+
+def _fit_line(pts):
+    n = len(pts)
+    mx = sum(p[0] for p in pts) / n
+    my = sum(p[1] for p in pts) / n
+    sxx = sum((p[0] - mx) ** 2 for p in pts)
+    if sxx <= 0:
+        return None
+    m = sum((p[0] - mx) * (p[1] - my) for p in pts) / sxx
+    c0 = my - m * mx
+    return m, c0, n, max(abs(p[1] - (m * p[0] + c0)) for p in pts)
+
+
+def _nosing_line(f, box, riser, tol=3.0):
+    """판 상자 안 챌판(단높이 ±20% 세로선)의 위 끝(같은 x 에 겹친 마감·구조 챌판은 가장 위)으로 디딤판 코 선 y = m·x + c0 를 맞춘다.
+    코 선에서 단높이 절반 넘게 벗어난 점(난간 기둥 밑 등)은 한 번 빼고 다시 맞춘다. 반환 (m, c0, 점 수, 잔차 최대) 또는 None"""
+    bx0, by0, bx1, by1 = box
+    tops = {}
     for a, b, c, d in f.segments:
-        dx, dy = c - a, d - b
-        L = math.hypot(dx, dy)
-        if L < 600:
+        if abs(a - c) <= tol and 0.8 * riser <= abs(d - b) <= 1.2 * riser and bx0 - 5 <= a <= bx1 + 5 \
+                and by0 - 5 <= min(b, d) and max(b, d) <= by1 + 5:
+            k = round(a / 20)
+            tops[k] = min(tops.get(k, min(b, d)), min(b, d))
+    pts = sorted((k * 20, y) for k, y in tops.items())
+    if len(pts) < 3:
+        return None
+    fit = _fit_line(pts)
+    if fit and fit[3] > 0.5 * riser:
+        keep = [p for p in pts if abs(p[1] - (fit[0] * p[0] + fit[1])) <= 0.5 * riser]
+        if len(keep) >= 3 and len(keep) >= 0.7 * len(pts):
+            fit = _fit_line(keep) or fit
+    return fit
+
+
+def _best_level(items, w):
+    """items [(코 선 위 높이, x0, x1, 쓴 높이들)] → 같은 높이(RAIL_SAME_H 안)끼리 묶어 가로 덮임이 가장 큰 묶음 (덮임 비, 쓴 높이들)"""
+    best = (0.0, [])
+    items = sorted(items, key=lambda q: q[0])
+    i = 0
+    while i < len(items):
+        j = i
+        while j + 1 < len(items) and items[j + 1][0] - items[i][0] <= RAIL_SAME_H:
+            j += 1
+        grp = items[i:j + 1]
+        cov = _iv_union([(q[1], q[2]) for q in grp]) / w
+        if cov > best[0]:
+            best = (cov, [h for q in grp for h in q[3]])
+        i = j + 1
+    return best
+
+
+def rail_by_flight(f, g, lays=None):
+    """계단 기하 g(analyze_stairs 결과, bands = 판 상자)의 판마다 난간 선이 그려졌는지.
+    lays: f.segments 와 같은 순서의 레이어 목록(없으면 None — 레이어 근거 없이 두 줄만 본다).
+    반환 [{번호(1부터, bands 순서 = 그림 위→아래), w, 판정: '레이어'|'두 줄'|'못 찾음'|'짧은 판'|'코 선 못 맞춤', 덮음, 높이}]
+    높이는 판정에 쓴 선들의 코 선 위 높이. 선의 양 끝 순서와 상관없다(왼쪽 끝을 앞으로 맞춘다)."""
+    ang0 = math.degrees(math.atan2(g["riser"], g["tread"]))
+    segs = []
+    for i, (a, b, c, d) in enumerate(f.segments):
+        dx = c - a
+        L = math.hypot(dx, d - b)
+        if dx == 0 or L < 300:
             continue
-        ang = abs(math.degrees(math.atan2(dy, dx))) % 180
-        ang = min(ang, 180 - ang)
-        if 20 <= ang <= 50:
-            sl.append((a, b, c, d, L, math.atan2(dy, dx) % math.pi))
-    sl.sort(key=lambda s_: s_[0])
-    out, used = [], set()
-    for i, s_ in enumerate(sl):
-        if i in used:
+        if abs(math.degrees(math.atan(abs((d - b) / dx))) - ang0) > RAIL_ANG_TOL:
             continue
-        nx, ny, ux, uy = -math.sin(s_[5]), math.cos(s_[5]), math.cos(s_[5]), math.sin(s_[5])
-        for j in range(i + 1, len(sl)):
-            t = sl[j]
-            if t[0] - s_[0] > s_[4] + 200:
-                break
-            if j in used or abs(s_[5] - t[5]) > 0.02:
+        if a > c:
+            a, b, c, d = c, d, a, b
+        segs.append((a, b, c, d, (d - b) / (c - a), lays[i] if lays else None, L))
+    out = []
+    for bi, box in enumerate(g.get("bands") or []):
+        bx0, by0, bx1, by1 = box
+        w = bx1 - bx0
+        rec = {"번호": bi + 1, "w": w, "덮음": 0.0, "높이": []}
+        if w < RAIL_MIN_W:
+            rec["판정"] = "짧은 판"
+            out.append(rec)
+            continue
+        p = _nosing_line(f, box, g["riser"])
+        if p is None or p[3] > 1.5 * g["riser"]:
+            rec["판정"] = "코 선 못 맞춤"
+            out.append(rec)
+            continue
+        m, c0 = p[0], p[1]
+        xc = (bx0 + bx1) / 2
+
+        def H(q, x):                       # y 는 아래로 커지므로 코 선 y - 선 y = 코 선 위 높이
+            return (m * x + c0) - (q[1] + q[4] * (x - q[0]))
+        cand = []
+        for q in segs:
+            a, b, c, d, sl, lay, L = q
+            if sl * m <= 0 or L < 0.3 * w:                     # 판과 같은 쪽으로 기운 선만, 판 폭의 30% 보다 짧은 선(간살 토막 등) 빼기
                 continue
-            dist = abs((t[0] - s_[0]) * nx + (t[1] - s_[1]) * ny)
-            if not 25 <= dist <= 95:
+            if not (bx0 <= (a + c) / 2 <= bx1):
                 continue
-            q = sorted([(t[0] - s_[0]) * ux + (t[1] - s_[1]) * uy, (t[2] - s_[0]) * ux + (t[3] - s_[1]) * uy])
-            ov = min(s_[4], q[1]) - max(0, q[0])
-            if ov >= 0.7 * min(s_[4], t[4]):
-                used.add(i)
-                used.add(j)
-                out.append((max(s_[4], t[4]), min(s_[1], s_[3]), max(s_[1], s_[3])))
-                break
+            xa, xb = max(a, bx0), min(c, bx1)
+            ha, hb = H(q, xa), H(q, xb)
+            if not (RAIL_H_MM[0] <= ha <= RAIL_H_MM[1] and RAIL_H_MM[0] <= hb <= RAIL_H_MM[1]):
+                continue
+            cand.append((q, xa, xb))
+        lay_items = [(H(q, xc), xa, xb, [H(q, xa), H(q, xb)]) for q, xa, xb in cand if q[5] and RAIL_LAYER_RE.search(q[5])]
+        pair_items = []
+        for x in range(len(cand)):
+            for y in range(x + 1, len(cand)):
+                (s_, sa, sb), (t_, ta, tb) = cand[x], cand[y]
+                if abs(math.degrees(math.atan(s_[4]) - math.atan(t_[4]))) > RAIL_PAIR_ANG:
+                    continue
+                x0, x1 = max(sa, ta), min(sb, tb)
+                if x1 - x0 < 0.7 * min(sb - sa, tb - ta):
+                    continue
+                cosv = math.cos((math.atan(s_[4]) + math.atan(t_[4])) / 2)
+                g0, g1 = H(s_, x0) - H(t_, x0), H(s_, x1) - H(t_, x1)
+                if g0 * g1 <= 0:                                  # 겹친 구간 안에서 엇갈림
+                    continue
+                if not (RAIL_PAIR_MM[0] <= abs(g0) * cosv <= RAIL_PAIR_MM[1] and RAIL_PAIR_MM[0] <= abs(g1) * cosv <= RAIL_PAIR_MM[1]):
+                    continue
+                pair_items.append(((H(s_, xc) + H(t_, xc)) / 2, x0, x1, [H(s_, x0), H(s_, x1), H(t_, x0), H(t_, x1)]))
+        cl, hl = _best_level(lay_items, w)
+        cp, hp = _best_level(pair_items, w)
+        if cl > RAIL_COVER:
+            rec.update(판정="레이어", 덮음=cl, 높이=hl)
+        elif cp > RAIL_COVER:
+            rec.update(판정="두 줄", 덮음=cp, 높이=hp)
+        else:
+            rec.update(판정="못 찾음", 덮음=max(cl, cp))
+        out.append(rec)
     return out
+
+
+def rail_verdict(res, g, name, length, layer_note=""):
+    """판별 결과 → {"판정", "글"(근거 칸), "경고"(확인사항, 없으면 ""), "그려진 판"}.
+    분모는 '단면에 그려진 구간'(가: 띠로 읽힌 구간 + 나: 그려져 있으나 챌판을 못 읽어 높이로 추정한 구간, g['drawn_flights']).
+    다: 단면에 그려지지 않고 기준층 반복·생략 표기로 곱해 산출에 넣은 구간(g['flights'] - 가 - 나)은 그림이 없어 검사 대상이 아니다.
+    g 에 drawn_flights 가 없으면(가르지 못함) 산출에 쓴 전체 구간을 분모로 두고 '추정'을 적는다(느슨해지지 않게)."""
+    nb = len(res)
+    F = max(int(g.get("flights") or nb), nb)                       # 산출에 쓴 전체 구간
+    nread = int(g.get("read_flights", nb))
+    dr = g.get("drawn_flights")
+    if dr is not None:
+        N = min(max(int(dr), nb), F)                               # 단면에 그려진 구간(가+나)
+        n_rep = F - N                                              # (다)
+        n_est = N - nb                                             # (나)
+        total_txt = (f"단면에 그려진 {N}구간(띠로 읽힌 {nb}" + (f", 챌판을 못 읽어 높이로 추정한 {n_est}" if n_est else "") + ")")
+        rep_txt = (f" 같은 그림을 반복하는 층(기준층 반복·생략 표기) {n_rep}구간은 단면에 그림이 없어 검사 대상 아님(산출에는 전체 {F}구간)."
+                   if n_rep else "")
+    else:
+        N, n_est, rep_txt = F, F - nb, ""
+        est = nread < F or g.get("coverage", 1) < 0.9
+        total_txt = f"전체 {N}구간" + (f"(추정: 챌판이 읽힌 구간 {nread}개, 나머지는 높이로 계산 — 그려지지 않은 반복 층인지 가르지 못함)" if est else "")
+    chk = [x for x in res if x["판정"] in ("레이어", "두 줄", "못 찾음")]
+    ok = [x for x in chk if x["판정"] != "못 찾음"]
+    miss = [x for x in chk if x["판정"] == "못 찾음"]
+    nl = sum(1 for x in ok if x["판정"] == "레이어")
+    hs = sorted(round(h) for x in ok for h in x["높이"])
+    nchk = len(chk)
+    found = []
+    if nl:
+        found.append(f"난간 레이어 선 {nl}구간")
+    if len(ok) > nl:
+        found.append(f"난간 후보선(나란한 두 줄, 레이어 근거 없음) {len(ok) - nl}구간")
+    unchk = [x for x in res if x not in chk]
+    un_txt = ""
+    if N - nchk > 0:
+        parts = []
+        if unchk:
+            parts.append("읽힌 띠 중 " + ", ".join(f"{x['번호']}번 {'짧음' if x['판정'] == '짧은 판' else '코 선 못 맞춤'}" for x in unchk[:5])
+                         + (" …" if len(unchk) > 5 else ""))
+        if n_est > 0:
+            parts.append(f"챌판이 안 읽힌 구간 {n_est}개")
+        un_txt = f" 검사 못 한 구간 {N - nchk}개(" + "; ".join(parts) + ")."
+    if nchk * 2 < N:
+        v = "확신 못 함"
+        warn = (f"은 {'단면에 그려진' if dr is not None else '전체'} {N}구간 중 {nchk}구간만 검사함(절반 미만)"
+                + (f", 그중 {len(ok)}구간에서 난간 선 확인" if ok else ""))
+    elif not miss:
+        v, warn = "도면 기준 그려짐", ""
+    elif ok:
+        v = "확신 못 함"
+        warn = (f"은 검사한 {nchk}구간 중 {len(ok)}구간에서만 난간 선 확인(못 찾은 구간: "
+                + ", ".join(f"{x['번호']}번" for x in miss[:8]) + ("…" if len(miss) > 8 else "") + ")")
+    else:
+        v = "검사한 구간에서 난간 선 미확인"
+        warn = f"은 검사한 {nchk}구간 모두에서 난간 선을 찾지 못함"
+    body = f"{name} — {total_txt} 중 {nchk}구간 검사, {len(ok)}구간에서 난간 선 확인"
+    if ok:
+        body += f" ({', '.join(found)}; 확인한 선은 디딤판 코 선 위 {hs[0]:,}~{hs[-1]:,}mm)"
+    body += "."
+    if miss:
+        body += " 선을 못 찾은 구간: " + ", ".join(f"{x['번호']}번" for x in miss[:8]) + ("…" if len(miss) > 8 else "") + "."
+    body += un_txt + rep_txt
+    tail = (f" {length:.1f}m 는 디딤판 기준" + (", 단면 확인 필요." if warn else ".")
+            + " 구간 번호는 단면 그림에서 위→아래로 읽힌 띠 순서(1부터)." + layer_note)
+    return {"판정": v, "그려진 판": len(ok), "경고": warn, "글": f"난간 선 판별 [{v}]: {body}{tail} (길이·채택은 그대로)"}
 
 
 def stair_handrail_dxf(frames, rules=None, n_floors=None):
@@ -679,26 +875,36 @@ def stair_handrail_dxf(frames, rules=None, n_floors=None):
                      "도곽": f.index, "기하": r, "frame": f})
     if rows and dup_notes:
         rows[-1]["근거"] += " / " + "; ".join(dup_notes)
-    # 핸드레일이 실제로 그려져 있는지: 손스침은 단면도에 '나란한 두 줄 사선'으로 그려진다. 도곽마다 그 길이를 재서 계단 경사 길이와 견준다.
-    # (아직은 표시만 한다. 길이는 디딤판을 따라 잰 값 그대로 — 손스침 선 인식이 검증되면 그려진 곳만 재도록 바꾼다)
-    by_frame = {}
+    # 핸드레일이 실제로 그려져 있는지(v37): 계단판마다 그 판 위 손스침 높이에 판과 같은 쪽으로 기운 난간 선이 있는지 본다(rail_by_flight).
+    # 표시만 한다. 계단의 채택·측수·길이·합계는 바꾸지 않는다(주기만 있는 계단을 세는지는 질문 50 대기).
+    lay_of, lay_fail = {}, False
+    try:
+        from .floor_metal import _seg_layers_for
+        lay_of = _seg_layers_for(list({id(r["frame"]): r["frame"] for r in rows
+                                       if r.get("frame") is not None and r.get("기하")}.values()))
+    except Exception:
+        lay_of, lay_fail = {}, True
     for r in rows:
-        if r.get("frame") is not None and r.get("기하"):
-            by_frame.setdefault(id(r["frame"]), []).append(r)
-    for rs_ in by_frame.values():
-        f = rs_[0]["frame"]
-        try:
-            rail = sum(L for L, _, _ in _rail_pairs(f)) / 1000.0
-        except Exception:
+        if r.get("frame") is None or not r.get("기하"):
             continue
-        slope = sum(r["기하"]["slope"] for r in rs_)
-        ratio = rail / slope if slope else 0
-        for r in rs_:
-            r["손스침선"] = round(rail, 1)
-            r["근거"] += f" / 이 도곽에 그려진 손스침 선(나란한 두 줄 사선) 합 {rail:.1f}m, 계단 경사 길이 {slope:.1f}m 의 {ratio:.0%}"
-        if ratio < 0.3:
-            LAST_WARNINGS.append(f"계단 핸드레일: '{rs_[0]['규격']}'(도곽 {f.index}) 은 손스침 선이 {'전혀 안 보임' if rail < 0.5 else f'경사 길이의 {ratio:.0%} 만 보임'}"
-                                 f" → 핸드레일이 안 그려진 계단일 수 있음. 길이 {sum(r['수량'] or 0 for r in rs_):.1f}m 는 디딤판 기준이라 확신 못 함 → 단면도 확인")
+        f = r["frame"]
+        lays = lay_of.get(id(f))
+        note = (" 레이어 조회 실패 — 레이어 근거 없이 선 모양으로만 봄." if lay_fail else
+                "" if lays is not None else " 이 파일은 실행 중 선 레이어가 남지 않아 레이어 근거 없이 선 모양으로만 봄.")
+        ttl = (f.title or "").strip()
+        nm = f"{r['규격']}(도곽 {f.index}" + (f" {ttl}" if ttl and ttl.replace(" ", "") not in r["규격"].replace(" ", "") else "") + ")"
+        try:
+            v = rail_verdict(rail_by_flight(f, r["기하"], lays), r["기하"], nm, r["수량"] or 0, note)
+        except Exception as ex:
+            v = {"판정": "검사 실패(확신 못 함)", "그려진 판": 0,
+                 "경고": f"은 난간 선 판별 중 오류({type(ex).__name__})로 검사하지 못함",
+                 "글": f"난간 선 판별 [검사 실패(확신 못 함)]: {nm} — 판별 중 오류({type(ex).__name__}). "
+                       f"{(r['수량'] or 0):.1f}m 는 디딤판 기준, 단면 확인 필요. (길이·채택은 그대로)"}
+        r["난간판정"] = v
+        r["근거"] += " / " + v["글"]
+        if v["경고"]:
+            LAST_WARNINGS.append(f"계단 핸드레일: '{r['규격']}'(도곽 {f.index}) {v['경고']} → 난간 선 판별 [{v['판정']}]. "
+                                 f"길이 {r['수량'] or 0:.1f}m 는 디딤판 기준이라 확신 못 함 → 단면도 확인")
     # 상식 검사 2: 도면에 적힌 계단실 이름 수와 읽은 계단 수
     names = set()
     for f in frames:
@@ -708,7 +914,7 @@ def stair_handrail_dxf(frames, rules=None, n_floors=None):
                 names.add(k)
     got = {_stair_key(r["규격"]) for r in rows if r["수량"] is not None} - {None}
     n_rows = sum(1 for r in rows if r["수량"] is not None)
-    # 한 단면 그림에 계단실 이름이 둘 함께 적혀 있으면(R현장 '계단실 #1' 바로 옆에 '계단실 #2') 그 그림이 두 계단실을 함께 나타낸다
+    # 한 단면 그림에 계단실 이름이 둘 함께 적혀 있으면(R현장'계단실 #1' 바로 옆에 '계단실 #2') 그 그림이 두 계단실을 함께 나타낸다
     if len(names) >= 2:
         for mname in sorted(names - got):
             src = None
@@ -728,6 +934,12 @@ def stair_handrail_dxf(frames, rules=None, n_floors=None):
                 rows.append({"항목": "계단 핸드레일", "규격": f"{mname} ({src['규격']} 그림에 이름이 함께 적힘)", "단위": "M", "수량": src["수량"],
                              "근거": f"도곽 {src['도곽']}: '{mname}' 단면도가 따로 없고 {_stair_key(src['규격'])} 단면 그림의 이름표 옆에 '{mname}' 가 함께 적혀 있음 → 같은 그림이 두 계단실을 나타내는 것으로 보고 같은 길이를 한 번 더 셈 (확신 못 함 → 확인)",
                              "도곽": src["도곽"], "기하": src.get("기하"), "frame": src.get("frame")})
+                if src.get("난간판정"):          # 같은 그림이므로 판별 결과도 같다
+                    rows[-1]["난간판정"] = src["난간판정"]
+                    rows[-1]["근거"] += f" / ({_stair_key(src['규격'])} 과 같은 그림) " + src["난간판정"]["글"]
+                    if src["난간판정"]["경고"]:
+                        LAST_WARNINGS.append(f"계단 핸드레일: '{mname}'({_stair_key(src['규격'])} 과 같은 그림, 도곽 {src['도곽']}) "
+                                             f"{src['난간판정']['경고']} → 난간 선 판별 [{src['난간판정']['판정']}] → 단면도 확인")
                 got.add(mname)
                 n_rows += 1
                 LAST_WARNINGS.append(f"계단 핸드레일: '{mname}' 는 단면도가 따로 없고 {_stair_key(src['규격'])} 그림에 이름이 함께 적혀 있어 같은 길이({src['수량']}m)로 한 번 더 셈 → 확인")
@@ -752,8 +964,13 @@ def stair_handrail_dxf(frames, rules=None, n_floors=None):
 # 평면도에 이름이 적히는 금속 품목. 도면마다 표기가 달라 '글자 수'일 뿐이므로 근거에 도곽·층별 개수를 적어 사람이 확인하게 한다.
 #   종류 "층합": 층마다 따로 있는 것 → 사용한 층 평면도의 글자 수를 층수 곱해서 더함
 #   종류 "최대": 한 줄기가 여러 층을 지나는 것(선홈통) → 평면도 가운데 글자가 가장 많은 한 장의 수
+#   (2026-11-30) 여섯째 값: 이 무늬에 걸리는 글은 그 줄에서 뺀다. 피난사다리(하향식 피난구)는 점검 사다리와 다른 물건이라
+#   '옥상·점검 사다리' 에서 빼고 '피난사다리 표기(공종 미확정)' 줄로 따로 낸다(조사 docs/조사_배연창_사다리_우편함_2026-11-30.md 3절,
+#   검토자 검토 A(1)). 견적 공종에 드는지는 사용자 답 대기(질문 47).
+EVAC_LADDER = r"피\s*난\s*사\s*다\s*리"
 INVENTORY = [
-    ("옥상·점검 사다리", r"사다리", "EA", "층합", r"사다리"),
+    ("옥상·점검 사다리", r"사다리", "EA", "층합", r"사다리", EVAC_LADDER),
+    ("피난사다리 표기(공종 미확정)", EVAC_LADDER, "EA", "층합", r"피난\s*사다리"),
     ("집수정", r"집수정", "EA", "층합", r"집수정"),
     ("우편함", r"우편함", "EA", "층합", r"우편함"),
     ("카스토퍼", r"카\s*스\s*토\s*퍼|카스타퍼|CAR\s*STOP", "EA", "층합", r"카스토퍼|카스타퍼"),
@@ -764,24 +981,66 @@ INVENTORY = [
 ]
 
 
+def overlap_key(t, nd=2):
+    """겹쳐 쓴 같은 글자를 알아보는 열쇠 (2026-11-30, 검토자 검토 B).
+    같은 도곽 안에서 전체 원문(공백만 정규화)·방향·글자 크기·글자 외곽 네 좌표가 모두 같으면 같은 글자를 여러 번 겹쳐 쓴 것으로 본다.
+    좌표는 소수 둘째 자리(0.01 도면 단위)까지 같아야 한다 — '일치'를 기본으로 하고, 겹쳐 쓴 실제 표본(R현장창호평면도 '피난사다리')에서
+    좌표가 흔들리는 것이 확인되기 전에는 넓히지 않는다. 원문이 다르면('우편함' / '우편함 상세참조') 다른 글이다.
+    도곽이 다르면 열쇠가 같아도 합치지 않는다(이 함수는 한 도곽 안에서만 쓴다)."""
+    return (re.sub(r"\s+", " ", t.text or "").strip(), t.angle, round(t.size or 0, 3),
+            round(t.x0, nd), round(t.y0, nd), round(t.x1, nd), round(t.y1, nd))
+
+
+def dedupe_overlaps(ts):
+    """한 도곽의 글자 목록 → (겹침을 하나로 남긴 목록, 뺀 개수)"""
+    seen, out = set(), []
+    for t in ts:
+        k = overlap_key(t)
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(t)
+    return out, len(ts) - len(out)
+
+
+LAST_INVENTORY = []        # 마지막 집계의 도곽별 내역 (확인용): [{항목, 도곽, 제목, 층수, 원시, 병합}]
+
+
 def keyword_inventory(plan_frames, rules=None):
-    """plan_frames: [(도곽, 층 튜플, 태그)] (창호 집계에 쓴 층별 평면도). → [{항목, 규격, 단위, 수량, 근거}]"""
+    """plan_frames: [(도곽, 층 튜플, 태그)] (창호 집계에 쓴 층별 평면도). → [{항목, 규격, 단위, 수량, 근거}]
+    2026-11-30: 한 도곽 안에 겹쳐 쓴 같은 글자는 한 번만 센다(overlap_key). 뺀 수는 근거에 '(원시 n, 겹친 글자 k 뺌)' 으로 적는다.
+    다른 층·다른 도곽의 같은 글은 그대로 따로 센다. 평면도 범위(plan_frames)는 바꾸지 않았다."""
     rows = []
-    for name, pat, unit, mode, est_pat in INVENTORY:
+    LAST_INVENTORY.clear()
+    for spec in INVENTORY:
+        name, pat, unit, mode, est_pat = spec[:5]
+        excl = re.compile(spec[5], re.I) if len(spec) > 5 and spec[5] else None
         rx = re.compile(pat, re.I)
-        per = []            # (도곽 제목, 층수, 글자 수)
+        per = []            # (도곽 제목, 층수, 글자 수, 원시 글자 수)
+        n_ex = 0
         for f, fl, _ in plan_frames:
-            n = sum(1 for t in f.texts if rx.search(t.text))
-            if n:
-                per.append((f.title, len(fl), n))
+            hit = [t for t in f.texts if rx.search(t.text) and not (excl and excl.search(t.text))]
+            if excl is not None:
+                n_ex += sum(1 for t in f.texts if rx.search(t.text) and excl.search(t.text))
+            if not hit:
+                continue
+            uniq, _ = dedupe_overlaps(hit)
+            per.append((f.title, len(fl), len(uniq), len(hit)))
+            LAST_INVENTORY.append({"항목": name, "도곽": getattr(f, "index", None), "제목": f.title, "층수": len(fl),
+                                   "원시": len(hit), "병합": len(uniq)})
         if not per:
             continue
         if mode == "층합":
-            q = sum(n * m for _, m, n in per)
+            q = sum(n * m for _, m, n, _ in per)
         else:
-            q = max(n for _, _, n in per)
-        ev = ", ".join(f"{ti} {n}" + (f"×{m}층" if m > 1 else "") for ti, m, n in per)
+            q = max(n for _, _, n, _ in per)
+        ev = ", ".join(f"{ti} {n}" + (f"(원시 {r}, 겹친 글자 {r - n} 뺌)" if r != n else "") + (f"×{m}층" if m > 1 else "")
+                       for ti, m, n, r in per)
+        if mode == "최대":
+            best = max(per, key=lambda p: p[2])
+            ev += f" → 최다 한 장: {best[0]}"
         rows.append({"항목": name, "규격": "글자 수(참고)", "단위": unit, "수량": q,
-                     "근거": f"평면도 글자 '{name.split('(')[0]}' {'층별 합' if mode == '층합' else '최다 한 장'}: {ev}",
+                     "근거": f"평면도 글자 '{name.split('(')[0]}' {'층별 합' if mode == '층합' else '최다 한 장'}: {ev}"
+                             + (f" (피난사다리 글자 {n_ex}개는 빼고 '피난사다리 표기(공종 미확정)' 줄로 따로)" if n_ex and spec[5] == EVAC_LADDER else ""),
                      "견적패턴": est_pat})
     return rows

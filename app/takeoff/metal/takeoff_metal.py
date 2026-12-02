@@ -212,11 +212,15 @@ def summary_rows(framing, beams, wm, est=None):
                          " / ".join(f"{e.name} {e.spec[:16]}" for e in est_st), sum(e.qty or 0 for e in est_st) if est_st else None,
                          "계단실별 길이 합 (견적이 계단실별로 안 나뉘면 이 줄로 비교)"))
     # 창호에서 나오는 금속
+    # v32: 집수정 뚜껑 줄(floor_metal, 구분 '집수정')이 나온 현장은 예전 '집수정 글자 수(참고)' 줄을 내지 않는다(같은 것을 두 번 내지 않게, 글자 수는 새 줄 근거에 진단값으로)
+    has_sump = any(r.get("구분") == "집수정" for r in wm)
     for r in wm:
         if r["항목"] == "계단 핸드레일":
             continue
-        if r.get("구분") in ("재료분리대", "트렌치"):
-            # v25 트렌치·재료분리대: 견적 품목과 짝짓지 않는다(견적 칸 비움). 수량 None(길이 미산출·세지 않음)은 그대로 둔다.
+        if has_sump and r["항목"] == "집수정" and r.get("견적패턴"):
+            continue
+        if r.get("구분") in ("재료분리대", "트렌치", "집수정"):
+            # v25 트렌치·재료분리대(v32 집수정 뚜껑도): 견적 품목과 짝짓지 않는다(견적 칸 비움). 수량 None(길이 미산출·세지 않음)은 그대로 둔다.
             rows.append((r["구분"], r["항목"], r.get("규격", ""), r.get("단위", ""), r.get("수량"), "", None, r.get("근거", "")))
             continue
         if r["항목"].startswith("외부그릴창"):

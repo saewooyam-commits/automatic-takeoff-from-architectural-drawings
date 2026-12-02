@@ -3,9 +3,22 @@
 건축 도면(DWG, DXF, 벡터 PDF)을 넣으면 창호일람표와 평면도를 찾아 **부호·크기·수량**을 엑셀로 뽑아 주는 프로그램입니다.
 순수 파이썬이고 실행 중에 AI를 쓰지 않습니다. 같은 도면이면 항상 같은 결과가 나옵니다.
 
-A tool that reads architectural drawings (DWG, DXF, vector PDF), finds window/door schedules and floor plans,
-and writes an Excel sheet with the mark, size and count of every window, door and selected metalwork item.
-Plain Python, no AI at runtime. Built for Korean-style drawings.
+![test](https://github.com/saewooyam-commits/automatic-takeoff-from-architectural-drawings/actions/workflows/test.yml/badge.svg)
+
+## English summary
+
+A command-line tool that reads architectural drawings (DWG, DXF, vector PDF), finds the window/door schedules and
+floor plans, and writes an Excel workbook with the mark, size and count of every window and door, plus selected
+metalwork items (stair handrails, trench covers, floor dividers, door hardware). It also writes a review PDF that
+marks on the drawing where each number was read from.
+
+- Plain Python, no AI at runtime: the same drawing always gives the same result.
+- When the drawing is unclear, the item is flagged for a person to check instead of being guessed.
+- Built for Korean-style drawings; most output text and code comments are in Korean.
+- Try it: `pip install -r requirements.txt`, then `python app/run.py examples/견본도면.dxf`.
+- Tests: `python -m pytest app/tests` (unit tests) and `python app/tests/regress.py` (sample drawing vs. its answer key).
+- Status: early. Developed against drawings from real building projects, which are not included for copyright reasons.
+  Expect mistakes on drawing styles it has not seen; always read the "확인사항" (things to check) sheet first.
 
 ## 무엇을 내는가
 - `<도면이름>_창호물량.xlsx` : 확인사항 / 창호물량 / 교차검증 / 파생물량(코킹·유리·철물) / 금속물량 / 정보 시트
@@ -33,7 +46,8 @@ DWG 파일을 읽으려면 DWG→DXF 변환기가 따로 필요합니다(이 저
 `examples/견본도면.dxf` 는 직접 그린 가상의 3층 건물 도면입니다(창호일람표 1장 + 1~3층 창호평면도). 실제 현장과 관계없습니다.
 
     python app/run.py examples/견본도면.dxf
-    python app/tests/regress.py        # 정답지와 비교: 부호 4/4, 크기 4/4, 수량 4/4
+    python app/tests/regress.py        # 견본 도면을 정답지와 비교: 부호 4/4, 크기 4/4, 수량 4/4
+    python -m pytest app/tests         # 단위 검사 (pip install pytest 필요)
 
 견본 도면의 AW-2 는 일람표에 4개소로 적혀 있지만 평면도에는 5개가 그려져 있습니다.
 프로그램이 이 차이를 찾아 "확인사항" 시트 맨 위에 알려 주는 것을 볼 수 있습니다.
