@@ -17,11 +17,12 @@ marks on the drawing where each number was read from.
 - Built for Korean-style drawings; most output text and code comments are in Korean.
 - Try it: `pip install -r requirements.txt`, then `python app/run.py examples/견본도면.dxf`.
 - Tests: `python -m pytest app/tests` (unit tests) and `python app/tests/regress.py` (sample drawing vs. its answer key).
-- Status: early. Developed against drawings from real building projects, which are not included for copyright reasons.
+- Status: v70 (2026-12-28), still early. Developed against drawings from real building projects, which are not included for copyright reasons.
   Expect mistakes on drawing styles it has not seen; always read the "확인사항" (things to check) sheet first.
 
 ## 무엇을 내는가
 - `<도면이름>_창호물량.xlsx` : 확인사항 / 창호물량 / 교차검증 / 파생물량(코킹·유리·철물) / 금속물량 / 정보 시트
+- `<도면이름>_견적서_초안.xlsx` : 수량을 옮겨 적은 견적서 초안(단가는 빈칸, 비율은 회사에 맞게 직접 입력)
 - `<도면이름>_창호물량_검토도면.pdf` : 프로그램이 읽은 자리를 도면 위에 표시한 PDF (사람이 확인하는 용도)
 - 확신하지 못하는 항목은 짐작하지 않고 "확인 필요"로 표시합니다.
 

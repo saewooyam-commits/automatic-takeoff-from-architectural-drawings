@@ -313,10 +313,16 @@ def _detail_values(f, item, hits):
     if not titles:
         return []
     mine = {id(t) for t in hits}
+    OWN = LAST.setdefault("detail_owner", {})   # v44: 값 글 id → (귀속 제목 글, 둘째로 가까운 다른 제목까지 거리 / 귀속 제목까지 거리)
 
     def owner(v):
-        t = min(titles, key=lambda t: (t.cx - v.cx) ** 2 + (t.cy - v.cy) ** 2)
-        return t if id(t) in mine or (_match_item(t.text) or (None,))[0] == item else None
+        ds_ = sorted((((t.cx - v.cx) ** 2 + (t.cy - v.cy) ** 2) ** 0.5, i) for i, t in enumerate(titles))
+        t = titles[ds_[0][1]]
+        if not (id(t) in mine or (_match_item(t.text) or (None,))[0] == item):
+            return None
+        d2 = next((d for d, i in ds_[1:] if _norm(titles[i].text) != _norm(t.text)), None)
+        OWN[id(v)] = (t, (d2 / max(ds_[0][0], 1e-9)) if d2 is not None else float("inf"))
+        return t
     out = []
     for v in f.texts:
         s = _norm(v.text)
@@ -347,6 +353,7 @@ def ladder_mail_evidence(frames, kinds, plan_counts=None, skipped_files=None):
     """사다리·피난사다리·우편함·택배함 근거 줄. 반환 (rows, summary{항목: 글})."""
     sched_ids = {id(f) for f in (kinds.get("schedule") or [])}
     old_files = set(kinds.get("old_revision") or [])
+    LAST["ladder_mail"] = []
     hits = []           # dict(item, sub, f, t(글 또는 None), x, y, text, raw, ends, ml)
     own = owner_map(frames)
     for f in frames:
@@ -448,13 +455,18 @@ def ladder_mail_evidence(frames, kinds, plan_counts=None, skipped_files=None):
     for h in hits:
         if h["f"] is not None and h["t"] is not None and h.get("fk") == "detail":
             by_f[(id(h["f"]), h["item"])].append(h)
+    LAST["detail_owner"] = {}
     for (fid, item), hs in by_f.items():
         f = hs[0]["f"]
         for v, s, val, unit, src in _detail_values(f, item, [h["t"] for h in hs]):
             sub = next((h["sub"] for h in hs if _norm(h["text"]) == src), hs[0]["sub"])
             lab = item if item == sub or sub is None else f"{item}({sub})"
-            rows.append(_row(lab, K_DETAIL_V, f, v.cx, v.cy, s, ST_VAL, val=val, unit=unit,
-                             extra=f"가장 가까운 상세 제목 '{src}' 에 딸린 값으로 봄(표·그림 칸 귀속은 사람이 확인)"))
+            r_ = _row(lab, K_DETAIL_V, f, v.cx, v.cy, s, ST_VAL, val=val, unit=unit,
+                      extra=f"가장 가까운 상세 제목 '{src}' 에 딸린 값으로 봄(표·그림 칸 귀속은 사람이 확인)")
+            ow = LAST["detail_owner"].get(id(v))
+            if ow is not None:          # v44: 귀속 제목(같은 사다리 상세인지)과 귀속의 분명함(둘째 제목 거리 비)
+                r_["_title"], r_["_ratio"], r_["_src"] = ow[0], ow[1], src
+            rows.append(r_)
     # 요약
     scope = _scope(frames, plan_counts, skipped_files)
     summary = {}
@@ -632,6 +644,8 @@ def smoke_evidence(frames, kinds, items, plan_counts=None, skipped_files=None):
     (8×글자 높이 안, 둘째로 가까운 다른 부호가 1.5배 넘게 멀 때만). 태그 수 × 그 도곽 층수가 창호 수와 같으면 '평면 기호로 대조된 창'."""
     import math
     rows = []
+    LAST["smoke_dec"] = []
+    LAST["smoke_plan"] = None
     sched = list(kinds.get("schedule") or [])
     sched_ids = {id(f) for f in sched}
     by_sheet = defaultdict(list)
@@ -706,10 +720,12 @@ def smoke_evidence(frames, kinds, items, plan_counts=None, skipped_files=None):
     tags = _tag_points(plan_counts) if plan_counts is not None else {}
     plan_marks = defaultdict(list)
     nolegend, amb = [], []
-    for f, fl, _ in (getattr(plan_counts, "plan_frames", []) or []):
+    from .sides import sides as _sides, whole as _whole
+    for q, fl, _ in _sides(plan_counts):      # v68 n14: 갈린 장은 자기 쪽 표시만(범례는 장 전체)
+        f = _whole(q)
         leg, leg_used = _legend_pairs(f)
         marks, seen = [], set()
-        for t in f.texts:
+        for t in q.texts:
             s = _norm(t.text)
             if id(t) in leg_used or overlap_key(t) in seen:
                 continue
@@ -736,6 +752,8 @@ def smoke_evidence(frames, kinds, items, plan_counts=None, skipped_files=None):
             plan_marks[d[0][1]].append((f, len(fl) or 1, d[0][2], t))
     for f, t, why in amb:
         rows.append(_row(ITEM_SMOKE, "평면 표기", f, t.cx, t.cy, _norm(t.text), ST_UNASSIGNED, extra=f"부호에 못 붙임: {why}"))
+    decs = []           # v44 자료 추정 기준(41번): 부호별 배연창 수량 판단 재료
+    LAST["smoke_dec"] = decs
     for code, d in sorted(codes.items()):
         it, f = d["it"], d["frame"]
         first = (d["texts"] or d["bae"] or [t for t, _, _ in d["floor"]] or [None])[0]
@@ -789,6 +807,21 @@ def smoke_evidence(frames, kinds, items, plan_counts=None, skipped_files=None):
         elif first is not None:
             rows.append(_row(ITEM_SMOKE, "평면 대조", f, first.cx, first.cy, "창호 집계 평면도에서 이 부호 옆 배연 표기를 못 찾음", "평면 대조 안 됨",
                              code=code, extra="평면에 배연 표기가 없거나 범례 없는 '배' 뿐이거나 귀속 미확정"))
+        if first is not None:
+            pn = None
+            pf = ""
+            if pm:
+                ut_ = {}
+                for g, nfl, tk, t in pm:
+                    ut_.setdefault((id(g), tk), (g, nfl))
+                pn = sum(nfl for g, nfl in ut_.values())
+                pf = ", ".join(dict.fromkeys(f"{getattr(g, 'index', '')} {(g.title or '').strip()}" for g, _, _, _ in pm))
+            decs.append({"code": code, "it": it, "frame": f, "x": first.cx, "y": first.cy,
+                         "texts_raw": [_norm(t.text) for t in d["texts"]],
+                         "marked": "; ".join(dict.fromkeys(_norm(t.text) for t in d["texts"])) or (f"단독 글자 '배' {len(d['bae'])}개" if d["bae"] else ""),
+                         "why": sorted(d["why"]), "neg": any(w.startswith("제외 문구") for w in d["why"]),
+                         "notes": [(s_, _parse_floor_list(FLOOR_NOTE_RE.search(s_).group(1))) for _, s_, _ in d["floor"]],
+                         "plan_n": pn, "plan_frames": pf})
     for code, pm in sorted(plan_marks.items()):
         if code in codes:
             continue
@@ -800,6 +833,11 @@ def smoke_evidence(frames, kinds, items, plan_counts=None, skipped_files=None):
     for f, fl, bae in nolegend:
         rows.append(_row(ITEM_SMOKE, "평면 단독 글자 '배'", f, bae[0].cx, bae[0].cy, f"단독 글자 '배' {len(bae)}개", "배 표기 발견·뜻 미확정",
                          val=len(bae), unit="평면 표기(층 곱 전)", extra="이 도곽에 '배 : 배연창' 범례 없음 — 부호에 붙이지 않음" + area_txt))
+    from .smoke68 import plan_marks as _pm68        # v68: 범례 없는 평면의 '배' + 면적산출 도면
+    try:
+        LAST["smoke_plan"] = _pm68(frames, plan_counts, nolegend)
+    except Exception as ex:
+        LAST["smoke_plan"] = {"error": f"{type(ex).__name__}: {ex}"}
     # 그 밖의 도면: 입면 지시 글, 면적산출, 제외 문구
     plan_ids = {id(f) for f, _, _ in (getattr(plan_counts, "plan_frames", []) or [])}
     other = defaultdict(list)
@@ -872,6 +910,301 @@ def smoke_evidence(frames, kinds, items, plan_counts=None, skipped_files=None):
         summ = " / ".join(parts or [f"근거 {len(rows)}줄"]) + " → 금속_근거 시트 (배연창 수량·단위는 세는 방법 확인 뒤. 창호 수는 배연창 수량이 아님)"
     LAST["smoke"] = rows
     return rows, summ
+
+
+# ---------------------------------------------------------------- v44 자료 추정 기준: 사다리·배연창 수량 줄 ----
+# docs/자료추정_기준_2026-12-08.md 1-1(41·45·46번), 검토 docs/검토_2026-12-08_자료추정기준.md.
+# 수량은 도면에서 읽은 값만(상세도에 같은 사다리로 명시된 개소, 배연 표시가 모든 틀에 적용되고 평면과 맞는 부호의 창 수).
+# 자료에서 정한 것은 단위(EA)·창틀당 1개·PIT 사다리 포함·하향식피난사다리 제외뿐이다. rules.json '자료추정' 을 끄면 줄이 나오지 않는다.
+
+JARYO_HEAD = "자료 추정 기준"
+DOUBLE_SMOKE = "창호 부호 줄과 같은 창(배연 기능 표시) — 견적에서 별도 장치 줄인지 창 포함인지 확인"
+
+
+def jaryo(R, key):
+    """rules '자료추정' 묶음의 항목 설정. 묶음이나 항목이 꺼져 있으면 None."""
+    if not isinstance(R, dict) or not R.get("사용"):
+        return None
+    r = R.get(key)
+    if not isinstance(r, dict) or not r.get("사용", True):
+        return None
+    return r
+
+
+def _sub_name(lab):
+    return lab.split("(", 1)[1].rstrip(")") if "(" in lab else "점검 사다리"
+
+
+def ladder_qty_rows(R):
+    """사다리 수량 줄(금속물량 시트 줄 튜플). 상세도 명시값 중 같은 상세 제목에 개소 하나와 높이 하나가 분명하게 붙은 것만 EA 로 낸다.
+    귀속이 불확실한 상세 값, 평면 지시 글만 있는 사다리는 수량을 비운 후보 줄. 피난사다리는 이 줄에 넣지 않는다(따로 근거 줄)."""
+    r = jaryo(R, "사다리")
+    if r is None:
+        return []
+    rows = LAST.get("ladder_mail") or []
+    ratio_min = float(r.get("귀속_거리비", 1.5) or 1.5)
+    basis = r.get("근거") or "견적 사다리 줄 단위 EA 90%"
+    unit = r.get("단위") or "EA"
+    out = []
+    vals = [x for x in rows if str(x.get("상태", "")).startswith(ST_VAL) and x["항목"].split("(")[0] == ITEM_LADDER]
+    groups = defaultdict(list)
+    for x in vals:
+        t = x.get("_title")
+        groups[(id(x.get("_f")), id(t) if t is not None else ("?", id(x)))].append(x)
+    conf, cands = {}, []
+    for g in groups.values():
+        sub = g[0]["항목"]
+        src = g[0].get("_src") or ""
+        cnt = sorted({x["관측값"] for x in g if x["관측 단위"] == "개소"})
+        hs = sorted({x["관측값"] for x in g if x["관측 단위"] == "mm(높이)"})
+        why = []
+        if g[0].get("_title") is None:
+            why.append("귀속 제목을 못 정함")
+        if len(cnt) != 1:
+            why.append("같은 상세에 개소 값 없음" if not cnt else "같은 상세에 개소 값이 여럿(" + ", ".join(f"{v:g}" for v in cnt) + ")")
+        if len(hs) != 1:
+            why.append("같은 상세에 높이 값 없음" if not hs else "같은 상세에 높이 값이 여럿(" + ", ".join(f"{v:,.0f}" for v in hs) + ")")
+        rs = [x.get("_ratio") or 0.0 for x in g]
+        if rs and min(rs) < ratio_min:
+            why.append(f"값 글에서 둘째로 가까운 다른 제목이 가까움(거리 비 {min(rs):.2f} < {ratio_min:g}) — 어느 상세의 값인지 불확실")
+        if why:
+            cands.append((sub, g, src, why))
+            continue
+        k = (sub, src, cnt[0], hs[0])
+        if k in conf:
+            conf[k]["dups"].append(g[0]["_f"])          # 같은 상세가 여러 장에 복사된 것: 한 번만
+            continue
+        conf[k] = {"sub": sub, "g": g, "src": src, "n": cnt[0], "h": hs[0], "dups": [], "ratio": min(rs) if rs else 0.0}
+    conf_subs = set()
+    for c in conf.values():
+        sn = _sub_name(c["sub"])
+        conf_subs.add(sn)
+        f = c["g"][0]["_f"]
+        ev = (f"{JARYO_HEAD}(근거: {basis}) / 수량·높이는 도면 명시(상세도 개소·높이): 도곽 {_frame_name(f)} 의 상세 제목 '{c['src']}' 에 가장 가까운 값 "
+              + ", ".join(f"'{x['원문']}'" for x in c["g"])
+              + (f" (둘째로 가까운 다른 제목까지 거리가 {c['ratio']:.1f}배 이상)" if c["ratio"] != float("inf") else " (같은 장에 다른 제목 없음)"))
+        if c["dups"]:
+            ev += " / 같은 상세가 다른 도곽에도 있음: " + ", ".join(_frame_name(g) for g in c["dups"]) + " — 한 번만 셈"
+        ev += " / 평면 지시 자리와 하나씩 잇지는 않음(금속_근거 시트)"
+        out.append((ITEM_LADDER, sn, f"H {c['h']:,.0f} ({c['src']})", unit, c["n"], "", None, ev))
+    for sub, g, src, why in cands:
+        sn = _sub_name(sub)
+        f = g[0]["_f"]
+        out.append((ITEM_LADDER, f"{sn} 후보 (상세도 값 귀속 불확실, 수량 비움)", "", unit, None, "", None,
+                    f"도곽 {_frame_name(f)} 상세 제목 '{src}' 근처 값 " + ", ".join(f"'{x['원문']}'" for x in g) + ": " + "; ".join(why)
+                    + f" → 확인. 단위 {unit}(자료 추정, {basis})"))
+    # 평면·단면 지시 글만 있는 사다리 → 후보 (같은 층 다른 도곽은 같은 자리일 수 있어 적게·많게 둘 다)
+    spots = [x for x in rows if x["항목"].split("(")[0] == ITEM_LADDER and str(x.get("상태", "")).startswith((ST_SPOT, ST_MAYBE))]
+    by_sub = defaultdict(list)
+    for x in spots:
+        by_sub[_sub_name(x["항목"])].append(x)
+    for sn, xs in by_sub.items():
+        plan = [x for x in xs if x["근거 종류"].startswith((K_PLAN, K_PLAN_X))]
+        other = [x for x in xs if x not in plan]
+        byk = defaultdict(lambda: defaultdict(int))
+        for x in plan:
+            k = _floor_key(x["_f"], x["_x"], x["_y"]) or ("?", id(x["_f"]))
+            byk[k][id(x["_f"])] += 1
+        lo = sum(max(d.values()) for d in byk.values())
+        hi = sum(sum(d.values()) for d in byk.values())
+        txt = ", ".join(dict.fromkeys(f"'{x['원문']}'({x['층·동'] or '층 미상'})" for x in xs))
+        ev = (f"평면 지시 자리 후보 {lo}곳" + (f"(같은 층 다른 도곽을 따로 보면 {hi}곳)" if hi != lo else "")
+              + (f", 단면·입면 지시 글 {len(other)}곳(더하지 않음)" if other else "") + f": {txt[:300]}"
+              + " → 상세도에 같은 사다리의 개소·높이가 명시되지 않아 수량을 내지 않음. 자리는 금속_근거 시트"
+              + (f" / 상세도 명시로 낸 '{sn}' 줄과 같은 사다리일 수 있음 — 더하지 않음" if sn in conf_subs else "")
+              + f". 단위 {unit}(자료 추정, {basis})")
+        out.append((ITEM_LADDER, f"{sn} 후보 (평면 지시 자리, 수량 비움)", "", unit, None, "", None, ev))
+    return out
+
+
+def _fl_sort(s):
+    m = re.fullmatch(r"(\d+)F", s)
+    return (0, int(m.group(1))) if m else (1, s)
+
+
+# v67: 일람표 칸의 배연창 글을 끝까지 아는 꼴로만 통과시킨다('배연창', '(배연창)', '배연창(2층~17층 해당)')
+_SMOKE_FL = r"(?:지하\s*)?\d{1,2}\s*(?:층|F)(?:\s*[~∼]\s*\d{1,2}\s*(?:층|F))?"
+KNOWN_SMOKE_TXT = re.compile(r"^[\s·\-\[(【<]*배\s*연\s*창[\s\])】>]*(?:\(\s*(?P<fl>" + _SMOKE_FL + r"(?:\s*,\s*" + _SMOKE_FL + r")*)\s*해\s*당\s*\)|적\s*용|설\s*치|\(\s*(?:개\s*폐|유\s*효)\s*면\s*적\s*[:：]?\s*\d+(?:\.\d+)?\s*(?:㎡|m2|M2)\s*\))?[\s\])】>]*$")
+
+
+def _smoke_text_floors(s):
+    """'2층~17층, 19F' → {'2F',…}."""
+    out = set()
+    for part in str(s).split(","):
+        ns = [int(x) for x in re.findall(r"\d{1,2}", part)]
+        if not ns or "지하" in part:
+            return None
+        out |= {f"{k}F" for k in range(ns[0], ns[-1] + 1)}
+    return out or None
+
+
+def _smoke_all(d, q, qbf, r):
+    """v67 '해당층안_전부': 일람표 칸에 배연창이 적힌 부호는 창이 있는 층이 모두 해당층 안이면 창 수 전부.
+    반환 (안의 창 수, 밖의 창 수, 도면 설명) 또는 None(근거가 모자라 앞 버전 방식으로)."""
+    it = d["it"]
+    if d["neg"] or not q:
+        return None
+    if getattr(it, "multistorey_evidence", None) or "다층" in str(getattr(it, "qty_basis", "") or ""):
+        return None                                                   # 한 틀이 여러 층에 걸친 창은 앞 방식(후보)
+    floors = []
+    for _, fs in d["notes"]:
+        if fs is None:
+            return None
+        floors.append(frozenset(fs))
+    for s_ in d.get("texts_raw") or []:
+        m = KNOWN_SMOKE_TXT.match(s_)
+        if not m:
+            return None
+        if m.group("fl"):
+            fs = _smoke_text_floors(m.group("fl"))
+            if fs is None:
+                return None
+            floors.append(frozenset(fs))
+    if len(set(floors)) > 1:
+        return None
+    if not d.get("texts_raw"):
+        if not d["notes"]:                                            # 단독 '배' 만으로는 올리지 않음
+            return None
+        if str(d.get("marked") or "").startswith("단독 글자") and floors[0] <= set(qbf):   # 주기의 층마다 창이 있으면 앞 방식이 같은 수를 냄
+            return None
+    if qbf and (abs(sum(qbf.values()) - q) > 1e-9                 # 층별 수량이 창 수와 어긋나면 모름
+                or any(re.search(r"[~～,]", str(k)) for k in qbf)):   # 묶음층 열쇠는 층마다 가를 수 없음
+        return None
+    alone = str(d["marked"] or "").startswith("단독 글자") and bool(d["notes"])       # '배' 글자보다 해당층 주기가 근거다
+    marked = (not alone and d["marked"][:60]) or (d["notes"][0][0] if d["notes"] else "")
+    pn = d["plan_n"]
+    diff = "" if pn is None or abs(pn - q) < 1e-9 else f"; 평면 배연 표기 {pn:g}틀과 다름(표시)"
+    if not floors:
+        return q, 0, f"일람표 칸 '{marked}' → 그 부호 창 {q:g}틀 전부(해당층 주기 없음){diff}"
+    if not qbf or abs(sum(qbf.values()) - q) > 1e-9:
+        return None
+    fs = floors[0]
+    n_in = sum(v for k, v in qbf.items() if k in fs)
+    if not n_in:
+        return None
+    n_out = q - n_in
+    diff = "" if pn is None or abs(pn - n_in) < 1e-9 else f"; 평면 배연 표기 {pn:g}틀과 다름(표시)"
+    return n_in, n_out, (f"일람표 칸 '{marked}', 해당층 {len(fs)}개 층 안의 창 {n_in:g}틀"
+                         + (f"(해당층 밖 {n_out:g}틀은 후보)" if n_out else " = 창 전부") + diff)
+
+
+def smoke_qty_rows(R):
+    """배연창 수량 줄. 부호마다: 배연 표시가 그 부호 칸(그림 칸 글·사양 글) 단위이고
+    (가) 해당층 주기가 없으면 평면 대조 틀 수 = 창호 수일 때, (나) 해당층 주기가 있으면 주기의 층이 모두 창호 결과에 있고
+    평면 대조가 있으면 그 수와도 같을 때 그 층들의 창 수 × 창틀당 개수를 EA 로 낸다. 아니면 두 수와 까닭을 적고 수량을 비운다."""
+    r = jaryo(R, "배연창")
+    if r is None:
+        return []
+    basis = r.get("근거") or "배연창 표시 창 수 = 견적 배연창 수, 3판 중 3판. 단위 EA 88%"
+    per = r.get("창틀당", 1) or 1
+    unit = r.get("단위") or "EA"
+    out, seen = [], set()                      # seen: 해당층안_전부 일 때 같은 부호를 두 번 내지 않음
+    for d in LAST.get("smoke_dec") or []:
+        it, code = d["it"], d["code"]
+        q = it.qty
+        qbf = {k: v for k, v in (getattr(it, "qty_by_floor", None) or {}).items() if k != "계" and v}
+        why, n, how = [], None, ""
+        pn = d["plan_n"]
+        if d["neg"]:
+            why.append("같은 칸에 제외 문구")
+        if not q:
+            why.append("창호 수량 없음")
+        notes = d["notes"]
+        full = None
+        key = (code, getattr(it, "building", None), q)
+        gap = getattr(it, "floor_gap", None)        # v67 (x_h): 일람표의 해당층 가운데 평면도에 부호가 없는 층 → 확정으로 올리지 않는다
+        if gap:
+            why.append(f"일람표 해당층 {','.join(gap)} 인데 평면도에 부호 없음(창이 더 있을 수 있음)")
+        if r.get("해당층안_전부"):
+            if key in seen:
+                continue
+            try:
+                if not why and isinstance(per, (int, float)) and per > 0:
+                    full = _smoke_all(d, q, qbf, r)
+                if full is not None:
+                    n, n_out, how = full
+                    loc = f"일람표 {_frame_name(d['frame'])} {_pos(d['frame'], d['x'], d['y'])}" if d.get("frame") is not None else ""
+                    n * per                                                  # 계산이 안 되면 앞 버전 방식으로
+            except Exception:
+                full, n, how = None, None, ""
+        if full is not None:
+            seen.add(key)
+            out.append((ITEM_SMOKE, ITEM_SMOKE, code, unit, n * per, "", None,
+                        f"{JARYO_HEAD}(근거: {r.get('해당층안_근거') or basis}) / 도면: {how}; 창틀당 {per:g}개 / {DOUBLE_SMOKE} / {loc}"))
+            if n_out:
+                out.append((ITEM_SMOKE, f"{ITEM_SMOKE} 후보 (수량 비움)", code, unit, None, "", None,
+                            f"해당층 밖의 창 {n_out:g}틀: 해당층 주기에 없는 층 → 확인 / {loc}"))
+            continue
+        if not why and notes:
+            fss = [fs for _, fs in notes]
+            if any(fs is None for fs in fss):
+                why.append("해당층 주기의 층 목록을 못 읽음")
+            elif len({frozenset(fs) for fs in fss}) > 1:
+                why.append("이 부호에 층이 다른 해당층 주기가 둘 이상: " + " / ".join(f"'{s}'" for s, _ in notes))
+            elif not qbf:
+                why.append("창호 결과에 층별 수량이 없음")
+            else:
+                fs = fss[0]
+                miss = sorted(fs - set(qbf), key=_fl_sort)
+                more = sorted((k for k in qbf if k not in fs), key=_fl_sort)
+                if miss:
+                    why.append(f"해당층 주기에만 있는 층 {','.join(miss)}(창호 결과의 그 층에 이 부호 없음)")
+                else:
+                    n0 = sum(qbf[k] for k in fs if k in qbf)
+                    if pn is not None and abs(pn - n0) > 1e-9:
+                        why.append(f"평면 대조 {pn:g}틀 ≠ 해당층 주기 층의 창 {n0:g}틀")
+                    else:
+                        n = n0
+                        how = (f"해당층 주기 '{notes[0][0]}' 의 층({len(fs)}개 층) = 창호 결과의 층, 창 {n0:g}틀" if not more else
+                               f"해당층 주기 '{notes[0][0]}' 의 층({len(fs)}개 층)의 창 {n0:g}틀만(그 밖 층 {','.join(more)} 의 "
+                               f"{sum(qbf[k] for k in more):g}틀은 뺌)")
+                        if pn is not None:
+                            how += f", 평면 대조 {pn:g}틀과 같음"
+                        if any("그 부호 칸의 주기" in str(x) and "배연창 해당층" in str(x) for x in (getattr(it, "notes", None) or [])):
+                            how += " (창호 결과의 짝·홀 층 배치 일부를 이 주기로 정함 — 2·3층 평면도 자리로 따로 확인된 것은 아님)"
+        elif not why:
+            if pn is None:
+                why.append("평면 대조 안 됨(창호 집계 평면도에서 이 부호 옆 배연 표기를 못 찾음) — 모든 틀에 적용되는지 도면으로 확인 못 함")
+            elif abs(pn - q) > 1e-9:
+                why.append(f"평면 대조 {pn:g}틀 ≠ 창호 {q:g}틀 — 일부 틀에만 배연 표시일 수 있음")
+            else:
+                n = q
+                how = f"일람표 칸 글 '{d['marked'][:60]}' 이 부호 단위(해당층 주기 없음), 평면 대조 {pn:g}틀 = 창호 {q:g}틀(평면도 {d['plan_frames']})"
+        loc = f"일람표 {_frame_name(d['frame'])} {_pos(d['frame'], d['x'], d['y'])}" if d.get("frame") is not None else ""
+        if n:
+            seen.add(key)
+            out.append((ITEM_SMOKE, ITEM_SMOKE, code, unit, n * per, "", None,
+                        f"{JARYO_HEAD}(근거: {basis}) / 도면: {how}; 창틀당 {per:g}개 / {DOUBLE_SMOKE} / {loc}"))
+        else:
+            out.append((ITEM_SMOKE, f"{ITEM_SMOKE} 후보 (수량 비움)", code, unit, None, "", None,
+                        "; ".join(why) + f" / 창호 {q if q is not None else '없음'}틀, 평면 대조 {('%g틀' % pn) if pn is not None else '없음'}"
+                        + (", 해당층 주기 " + " / ".join(f"'{s}'" for s, _ in notes) if notes else "")
+                        + f" → 확인 / {DOUBLE_SMOKE} / {loc}. 단위 {unit}(자료 추정, {basis})"))
+    return out
+
+
+def qty_rows(R):
+    """v44: 자료 추정 기준 사다리·배연창 수량 줄 (금속물량 시트 줄 튜플). 스위치가 꺼져 있으면 빈 목록."""
+    return ladder_qty_rows(R) + smoke_qty_rows(R) + smoke_plan_rows(R)
+
+
+def smoke_plan_rows(R):
+    """v68: 평면의 '배' 표시 합(부호 구분 없음). 일람표 부호로 낸 배연창 줄이 있으면 두 번 세지 않게 수량을 비운 후보만 낸다."""
+    r = jaryo(R, "배연창")
+    p = LAST.get("smoke_plan")
+    if r is None or not p or not r.get("평면표시_면적산출"):
+        return []
+    unit = r.get("단위") or "EA"
+    cand = (ITEM_SMOKE, f"{ITEM_SMOKE} 후보 (수량 비움)", "평면 '배' 표시", unit, None, "", None)
+    if p.get("error"):
+        return [cand + (f"평면 '배' 표시 읽기 실패({p['error']}) → 확인",)]
+    per = r.get("창틀당", 1) or 1
+    how = (f"도면: 창호평면도의 '배' 표시 {p['detail']} = {p['n']}곳; 뜻은 '{p['mean']}' 도면의 '배'·'배연창' 표시; {p['second']}. 창호평면도에 범례 '배 : 배연창' 은 없음, 부호 구분 없음")
+    if LAST.get("smoke_dec"):
+        return [cand + (f"참고값 {p['n']}: {how}. 일람표 배연창 부호가 따로 있음 → 겹치는지 확인",)]
+    if p["ok"]:
+        return [(ITEM_SMOKE, ITEM_SMOKE, "평면 '배' 표시", unit, p["n"] * per, "", None, f"{JARYO_HEAD}(근거: 도면의 표시 수 두 가지가 같음) / {how}")]
+    return [cand + (f"참고값 {p['n']}: {how} → 확인",)]
 
 
 # ---------------------------------------------------------------- ④ 난간 표기 목록 ----

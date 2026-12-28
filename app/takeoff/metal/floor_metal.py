@@ -21,7 +21,10 @@ import re
 import statistics
 from collections import Counter, defaultdict
 
+from ..buildings import building_of
+from ..schedule2 import door_span, read_places
 from ..tags import floors_from_title, floor_sort_key
+from .sides import sides, whole
 
 TRENCH_LAYER = re.compile(r"트렌치|트랜치|TRENCH", re.I)
 DIV_LAYER = re.compile(r"재료\s*분리대", re.I)
@@ -41,6 +44,15 @@ DOUBLE_RE = re.compile(r"양\s*여닫이|쌍\s*여닫이|양개|쌍문|쌍\s*개
 GENERIC_HW = re.compile(r"^\s*(부속\s*철물\s*일체|철물\s*일체|일체|-|)\s*$")
 
 TR_TXT = re.compile(r"트[렌랜]치|TRENCH", re.I)
+# v46 (7): 삭제 대상이 트렌치로 명시된 개정 주기('● 오픈트렌치 삭제/2024.04.23.') — 설치 단서 수에서 뺀다. 글 전체가 '<트렌치> 삭제[/날짜]' 꼴일 때만
+TR_DEL = True
+TR_DEL_RE = re.compile(r"^[\s●○◎•·※*\-]*((?:오픈|OPEN|무소음|커버|COVER|스틸\s*그레이팅|라인)?\s*(?:트[렌랜]치|TRENCH))\s*삭제\s*(?:[/(]\s*[\d.\s/-]*\)?)?\s*$", re.I)
+TR_DEL_MIX_RE = re.compile(r"삭제", re.I)            # 위 꼴이 아닌데 '삭제' 가 든 트렌치 글(삭제 후 신설 등): 빼지 않고 원문 표시
+# v46 (2): 한 도곽에 서로 다른 층의 평면 그림이 둘 이상(소제목 '지하3층 평면도' + '지하2층 평면도')이면, 그림 사이 빈 틈으로 확실히 나뉘고
+# 금속 도형(트렌치·재료분리대 레이어)이 한쪽 그림에만 있을 때만 나눠 층마다 따로 본다. 못 나누면 금속 기준 도곽 후보에서 뺀다(중간점 추정 안 함)
+MF_SPLIT = True
+MF_SUB_RE = re.compile(r"평면도|창호도|안내도|부호도")
+MF_MIN_SEGS = 100           # 나눈 조각마다 이만큼 선이 있어야 '그림'으로 본다
 CIVIL_TXT = re.compile(r"측구|토목|U\s*형|조경", re.I)
 DIV_TXT = re.compile(r"재료\s*분리대", re.I)
 NOTE_TXT = re.compile(r"설치|상이|이질|만나는|사용|시공", re.I)
@@ -104,6 +116,133 @@ def _is_metal_plan(f, classify=None):
         except Exception:
             return False
     return bool(re.search(r"창호도|안내도|부호도", t))
+
+
+def _mf_subtitles(f):
+    """도곽 안 층 평면 소제목 [(글, 층)] (층이 하나로 읽히는 '…평면도' 글 중 가장 큰 글자 크기의 것)."""
+    subs = []
+    for t in getattr(f, "texts", []) or []:
+        if getattr(t, "angle", 0) or not t.text or not MF_SUB_RE.search(re.sub(r"\s", "", t.text)):
+            continue
+        fl = floors_from_title(t.text)
+        if len(fl) == 1:
+            subs.append((t, fl[0]))
+    if not subs:
+        return []
+    big = max(getattr(t, "size", 0) or (t.y1 - t.y0) for t, _ in subs)
+    return [(t, fl) for t, fl in subs if (getattr(t, "size", 0) or (t.y1 - t.y0)) >= big * 0.8]
+
+
+def _mf_gap(segs, lo, hi, y0, y1, n=400):
+    """x 가 lo~hi 인 띠에서 선이 없는 가장 넓은 빈 구간 (가운데 x, 폭). 긴 선(띠 폭 30% 넘는 테두리·치수선)은 무시. 없으면 None."""
+    step = (hi - lo) / n
+    if step <= 0:
+        return None
+    cov = [False] * n
+    for a, b, c, d in segs:
+        sx0, sx1 = min(a, c), max(a, c)
+        if sx1 < lo or sx0 > hi or sx1 - sx0 > (hi - lo) * 0.3 or not (y0 <= min(b, d) and max(b, d) <= y1):
+            continue
+        for i in range(max(0, int((sx0 - lo) / step)), min(n - 1, int((sx1 - lo) / step)) + 1):
+            cov[i] = True
+    best, i = (0, None), 0
+    while i < n:
+        if cov[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and not cov[j]:
+            j += 1
+        if j - i > best[0]:
+            best = (j - i, (i + j) / 2)
+        i = j
+    return (lo + best[1] * step, best[0] * step) if best[1] is not None else None
+
+
+def _lay_box(r):
+    if r.get("k") == "ins":
+        return (r["cx"] - r["w"] / 2, r["cy"] - r["h"] / 2, r["cx"] + r["w"] / 2, r["cy"] + r["h"] / 2)
+    xs, ys = [p[0] for p in r["pts"]], [p[1] for p in r["pts"]]
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _mf_split(f):
+    """v46 (2): 여러 층 소제목이 든 도곽 f 를 층별 조각으로 나눈다.
+    반환 (조각 목록, 층 목록, 못 나눈 까닭). 층 소제목이 2층 미만이면 (None, [], '')."""
+    subs = _mf_subtitles(f)
+    floors = sorted({fl for _, fl in subs}, key=floor_sort_key)
+    if len(floors) < 2:
+        return None, [], ""
+    if len(subs) != len(floors):
+        return [], floors, "같은 층 소제목이 둘 이상이라 어느 그림의 것인지 못 정함"
+    subs.sort(key=lambda x: x[0].cx)
+    h = max(t.y1 - t.y0 for t, _ in subs)
+    if max(t.cy for t, _ in subs) - min(t.cy for t, _ in subs) > h * 4:
+        return [], floors, "소제목이 한 줄로 나란하지 않음(위아래로 쌓인 그림: 소제목이 어느 그림 것인지 못 정함)"
+    x0, y0, x1, y1 = f.bounds
+    cuts = []
+    for (a, _), (b, _) in zip(subs, subs[1:]):
+        g = _mf_gap(f.segments, a.cx, b.cx, y0, y1)
+        if g is None or g[1] < h * 2:
+            return [], floors, "두 그림 사이에 선이 없는 빈 틈이 없음"
+        cuts.append(g[0])
+    xs = [x0] + cuts + [x1]
+    lays = list(getattr(f, "layered", None) or [])
+    for r in lays:
+        try:
+            if not (r.get("k") == "ins" or TRENCH_LAYER.search(r.get("layer", "")) or DIV_LAYER.search(r.get("layer", ""))):
+                continue
+            bx = _lay_box(r)
+        except Exception:
+            continue
+        if any(bx[0] < c < bx[2] for c in cuts):
+            return [], floors, "트렌치·재료분리대 도형이 두 그림에 걸침"
+    import copy
+    parts = []
+    for k, (t, fl) in enumerate(subs):
+        a, b = xs[k], xs[k + 1]
+        segs = [s for s in f.segments if a <= min(s[0], s[2]) and max(s[0], s[2]) <= b]
+        if len(segs) < MF_MIN_SEGS:
+            return [], floors, f"'{t.text.strip()}' 쪽 조각에 그림 선이 거의 없음"
+        p = copy.copy(f)
+        p.segments = segs
+        p.texts = [u for u in f.texts if a <= u.cx <= b]
+        lp = []
+        for r in lays:
+            try:
+                bx = _lay_box(r)
+            except Exception:
+                continue
+            if a <= (bx[0] + bx[2]) / 2 <= b:
+                lp.append(r)
+        p.layered = lp
+        p.bounds = (a, y0, b, y1)
+        p.width = b - a
+        p.title = t.text.strip()
+        p.mf_parent = f
+        parts.append(p)
+    return parts, floors, ""
+
+
+def _mf_clues(f):
+    """뺀 도곽 안의 금속 단서(글자 원문 일부·트렌치 레이어 도형 수). 사람이 그 도곽을 볼 때 무엇을 찾을지 알리려는 것."""
+    try:
+        ws = []
+        for t in getattr(f, "texts", []) or []:
+            s = (t.text or "").strip()
+            if s and re.search(r"트[렌랜]치|TRENCH|집수정|SUMP|재료\s*분리", s, re.I) and s not in ws:
+                ws.append(s)
+        n_lay = sum(1 for r in (getattr(f, "layered", None) or []) if TRENCH_LAYER.search(r.get("layer", "") or ""))
+        if not ws and not n_lay:
+            return ""
+        out = f" (이 도곽 안 금속 단서: 글자 {len(ws)}개"
+        if ws:
+            out += " — " + ", ".join(f"'{s[:30]}'" for s in ws[:6]) + (" …" if len(ws) > 6 else "")
+        if n_lay:
+            out += f", 트렌치 레이어 도형 {n_lay}개"
+        return out + ")"
+    except Exception:
+        return ""
 
 
 def _candidate_frames(frames, plan_frames):
@@ -592,9 +731,42 @@ def _multi_detail(f):
 class _Ctx:
     """현장 한 곳의 금속 도곽 정리 결과 (두 함수가 같이 쓴다)."""
     def __init__(self, frames, plan_frames):
-        self.plan_frames = list(plan_frames or [])
+        merged = {}      # v68 n14: '기준층' 소제목으로 두 번 든 장은 태그를 합쳐 한 장으로(반쪽 태그만 보이던 것)
+        for e in plan_frames or []:
+            old = merged.get(id(e[0]))
+            merged[id(e[0])] = e if old is None else (old[0], old[1], list(old[2]) + list(e[2]))
+        self.plan_frames = list(merged.values())
         self.plan_ids = {id(f) for f, _, _ in self.plan_frames}
         cands = _candidate_frames(frames, self.plan_frames)
+        # v46 (2): 제목에 층이 하나인데 안에 다른 층 평면 그림이 같이 든 도곽(마리아동탄 주차계획도 도곽 16: 지하3층 + 지하2층)
+        self.mf_notes, self.mf_excluded = [], []
+        if MF_SPLIT:
+            out_ = []
+            for f in cands:
+                if not floors_from_title(getattr(f, "title", "") or "") or id(f) in self.plan_ids:
+                    out_.append(f)
+                    continue
+                try:
+                    parts, fls, why = _mf_split(f)
+                except Exception as ex:
+                    parts, fls, why = None, [], ""
+                    self.mf_notes.append(f"{_ftitle(f)} 여러 층 도곽 검사 실패: {ex}")
+                if parts is None:
+                    out_.append(f)
+                elif parts:
+                    out_ += parts
+                    self.mf_notes.append(f"{_ftitle(f)} 안의 층별 평면 그림 {len(parts)}개(" + ", ".join(p.title for p in parts)
+                                         + ")를 그림 사이 빈 틈으로 나눠 층마다 따로 봄(금속 도형은 모두 한쪽 그림 안)")
+                else:
+                    self.mf_excluded.append((f, fls, why))
+                    self.mf_notes.append(f"{_ftitle(f)} 에 {', '.join(_flabel((x,)) for x in fls)} 평면 그림이 같이 있는데 나누지 못함({why}) "
+                                         "→ 금속(트렌치·집수정·재료분리대) 기준 도곽 후보에서 뺌, 이 도곽의 표시는 확인 필요"
+                                         + _mf_clues(f))
+            cands = out_
+            for f, fls, _w in self.mf_excluded:
+                alone = [x for x in fls if not any(tuple(floors_from_title(getattr(g, "title", "") or "")) == (x,) for g in cands)]
+                if alone:
+                    self.mf_notes.append(f"{_ftitle(f)} 을 빼면 {', '.join(_flabel((x,)) for x in alone)} 은 금속을 볼 다른 평면도가 없음 → 그 층 금속 물량 미확정")
         # 여러 상세를 모은 도곽은 합계·대표 도곽 고르기에서 뺀다 (근거에만 적는다) (v26)
         self.multi = []
         for f in cands:
@@ -1329,6 +1501,19 @@ SC_FLOOR_TXT = re.compile(r"층|동$")
 SC_RANGE_RE = re.compile(r"^\s*([A-Z]{0,2})(\d{2,4})\s*[~∼]\s*([A-Z]{0,2})(\d{2,4})\s*$")
 
 
+def _span_on(f):
+    return bool((getattr(f, "sched_rules", None) or {}).get("문번호범위펴기"))
+
+
+def _span(text):
+    """v67 (x_m): 창호 쪽과 같은 뜻(schedule2.door_span)의 번호 범위 → (머리 글자, 번호 목록). 못 펴는 글·오류는 None(앞 판정으로 둔다)."""
+    try:
+        sp = door_span(text)
+    except Exception:
+        return None
+    return (sp[0], sp[1]) if sp and sp[1] else None
+
+
 def _sc_door_rows(f):
     """R현장식 문일람표 도곽 → 문 줄 [{tbl, floor_raw(층 칸 글 목록), no, n(문 수: 번호 1개=1, 'A41~A54'=14), room, size, w, h, set_raw, note, ref, y, frame, lead}].
     줄은 문 번호~SET 칸을 가로지르는 괘선으로 나눈다. 층 칸은 괘선이 없거나(왼쪽 표) 줄마다 그어져 있어(오른쪽 표) 괘선으로 묶음을 못 정한다 →
@@ -1354,7 +1539,7 @@ def _sc_door_rows(f):
         # 줄 괘선: 문 번호 칸을 가로지르는 선(개폐방향 칸처럼 여러 줄을 합친 칸에서는 선이 끊기므로 SET 칸까지 요구하지 않는다)
         rows_y = _uniq_y([y for x0, x1, y in H if x0 <= sp["no"][0] + 1 and x1 >= sp["no"][1] - 1 and not _frame_wide(f, x0, x1) and y > hdr_bot - 1], hh * 0.3)
         no_all = sorted([t for t in f.texts if sp["no"][0] < t.cx < sp["no"][1] and t.cy > hdr_bot and t.angle == 0
-                         and (DOOR_NO_RE2.match(t.text) or SC_RANGE_RE.match(t.text))], key=lambda t: t.cy)
+                         and (DOOR_NO_RE2.match(t.text) or SC_RANGE_RE.match(t.text) or (_span_on(f) and _span(t.text)))], key=lambda t: t.cy)
         if len(rows_y) < 3 and len(no_all) >= 2:
             # 줄 괘선이 없는 표(R현장문일람표 왼쪽 표): 문 번호 글자 간격의 가운데로 줄을 나눈다
             gaps = sorted(b.cy - a.cy for a, b in zip(no_all, no_all[1:]) if b.cy - a.cy > hh * 0.5)
@@ -1377,8 +1562,11 @@ def _sc_door_rows(f):
                     for k in ("room", "size", "set", "note")}
             rest = " ".join(t.text.strip() for t in sorted(band, key=lambda t: t.cx))
             m1, mr = DOOR_NO_RE2.match(no), SC_RANGE_RE.match(no)
+            sp_ = _span(no) if _span_on(f) and not m1 else None
             if m1:
                 n, kind = 1, "번호"
+            elif sp_:                                   # v67 (x_m): 'A41-A42', 'A-41~A-42', 'A41～A42'
+                n, kind = len(sp_[1]), "범위"
             elif mr and (mr.group(3) in ("", mr.group(1))) and int(mr.group(4)) > int(mr.group(2)):
                 n, kind = int(mr.group(4)) - int(mr.group(2)) + 1, "범위"
             else:
@@ -1429,6 +1617,15 @@ def _fl_of(label):
 def _hw_item_key(it):
     n, code, desc, model = it
     return (desc, code, model)
+
+
+FH_SET_RE = re.compile(r"FLOOR\s*(?:HINGE|CLOSER)|플로어\s*힌지|후로아\s*힌지", re.I)
+
+
+def _fhc(r, key, v):
+    """v44 3단계(강화도어): 하드웨어 SET 에서 확정으로 센 플로어힌지(FLOOR HINGE·FLOOR CLOSER) 개수를 문 줄에도 적는다(r['fh_conf'])."""
+    if FH_SET_RE.search(key[0] or ""):
+        r["fh_conf"] = r.get("fh_conf", 0) + v
 
 
 def _hw_set_text(sets, s):
@@ -1628,7 +1825,7 @@ def _unit_type_tags(frames):
     per, ev, bad = defaultdict(Counter), [], defaultdict(list)
     for f in cands:
         try:
-            tg = find_tags(f)
+            tg = find_tags(f, probe=True)
         except Exception:
             tg = []
         if not tg:
@@ -1967,6 +2164,7 @@ def _bg_hardware(frames, plan_counts):
                 for r in ok_rows:
                     for it in sets[r["set"]]["items"]:
                         conf[_hw_item_key(it)] += it[0] * r["qty"]
+                        _fhc(r, _hw_item_key(it), it[0] * r["qty"])
                         conf_src[_hw_item_key(it)][r["set"]] += r["qty"]
                 if via[0] == "sib":
                     bound_sibs.add(via[1])
@@ -1985,12 +2183,14 @@ def _bg_hardware(frames, plan_counts):
                     if len(set(q.values())) == 1:
                         for r in ok_rows:
                             conf[key] += q[r["set"]] * r["qty"]
+                            _fhc(r, key, q[r["set"]] * r["qty"])
                             conf_src[key][r["set"]] += r["qty"]
                     else:
                         for r in ok_rows:
                             cand[key] += q[r["set"]] * r["qty"]
                         cand_why[key].add(f"{'/'.join(codes)} [{fl_txt}] SET 여럿({', '.join(sset)}) — SET별 배분은 평면도로 대조 못 함")
                 for r in rs:
+                    r["sset"] = sset          # v67: hw_v67.distribute_sets 가 SET 별 문 수를 나눌 때 본다
                     r["status"] = "확정" if len(sset) == 1 else "확정(SET 여럿: 모든 SET 에 같은 개수로 든 품목만)"
                     r["why"] = "" if len(sset) == 1 else f"같은 층 묶음 SET {', '.join(sset)}"
             else:
@@ -2018,6 +2218,84 @@ SC_SAME_SPOT_MM = 2500.0     # (c) 두 창호평면도의 같은 문 번호 글�
 SC_SAME_SPOT_RATIO = 0.5     # (c) 그리고 자기 번호까지 거리 ≤ 가장 가까운 다른 문 번호까지 거리 × 0.5 (글자를 옮겨 적은 문을 다른 문과 헷갈리지 않게)
 
 
+def _range_nos(r):
+    """v67 (x_h): 번호 범위 문 줄('B41~B44') → 번호 목록. 스위치(일람표칸.문번호범위펴기)가 꺼져 있거나 범위 줄이 아니면 []."""
+    if r.get("kind") != "범위" or not (getattr(r.get("frame"), "sched_rules", None) or {}).get("문번호범위펴기"):
+        return []
+    no = r.get("no") or ""
+    sp = _span(no)
+    if not sp:
+        return []
+    dash = "-" if sp[0] and re.match(r"\s*[A-Z]+-", no) else ""      # 표에 'A-41' 꼴로 적었으면 번호 하나짜리 줄과 같은 꼴로
+    return [f"{sp[0]}{dash}{n}" for n in sp[1]]
+
+
+def _nos_safe(r):
+    """v67 (x_m): _range_nos 가 오류를 내면 그 줄만 앞 동작(범위 줄 그대로)으로 두고 표시한다."""
+    try:
+        return _range_nos(r)
+    except Exception as ex:
+        r["nos_err"] = f"번호 범위 '{r.get('no')}' 를 펴지 못함({type(ex).__name__}: {ex}) → 범위 줄 그대로 둠, 확인"
+        return []
+
+
+def _no_key(s):
+    m = DOOR_NO_RE2.match(s)
+    return m.group(1) + m.group(2) if m else s
+
+
+def _door_bld(r):
+    """v67 (x_m): 문 줄이 든 일람표의 동. pipeline 이 도곽에 적은 door_bld(동이 2개 이상일 때만 값), 없으면 도곽 제목."""
+    f = r.get("frame")
+    return f.door_bld if hasattr(f, "door_bld") else building_of(getattr(f, "title", "") or "")
+
+
+def _hw_counts(r):
+    """v67 (x_m): 이 줄의 문이 철물 확정·후보 수에 들어가는가."""
+    return r.get("set") is not None and r.get("mem") == "확실"
+
+
+def _sc_overlaps(rows):
+    """v67 (x_m): 번호 범위 줄이 다른 줄과 같은 번호를 가지면 창호(schedule2._door_list)와 같이 센다:
+    번호 하나짜리 줄이 먼저, 그다음 앞에 적힌 범위 줄. 겹친 (번호, 층)은 뒤의 줄에서 뺀다(r['doors']=남은 번호 수, r['units']=남은 번호×층 수).
+    두 줄의 SET 이나 층 묶음이 다르면 둘 다 확정하지 않는다(r['dup_hold']). SET 이 다르면 양쪽 철물을 모두 후보에 남긴다.
+    층이 안 겹치면 겹침이 아니다. 번호 하나짜리 줄끼리는 앞 동작.
+    동이 다른 일람표의 같은 번호는 겹침이 아니다(창호 쪽이 '101동·D-41' 로 따로 셈). 철물로 세지 않는 앞 줄(SET 빈칸·목록에 없음·소속 불명)은
+    번호를 가져가지 않는다: 뒤 줄에 남기고 두 줄 모두 확정하지 않는다."""
+    held = defaultdict(list)                        # (동, 번호) → [(줄, 층 집합)]
+    live = [r for r in rows if r["n"] is not None and r["fls"] and _span_on(r.get("frame"))]
+    for r in [r for r in live if r["kind"] == "번호"]:
+        held[(_door_bld(r), _no_key(r["no"]))].append((r, set(r["fls"])))
+    for r in [r for r in live if r["kind"] == "범위"]:
+        nos = _nos_safe(r)
+        if not nos:
+            continue
+        fls, units, left, gone = set(r["fls"]), 0, 0, []
+        for no in nos:
+            k = (_door_bld(r), _no_key(no))
+            hit = [(q, qf) for q, qf in held[k] if qf & fls]
+            took = [qf for q, qf in hit if _hw_counts(q) and (q["set_raw"] or "").strip() == (r["set_raw"] or "").strip()]
+            rest = fls - set().union(*took) if took else fls
+            units += len(rest)
+            left += bool(rest)
+            if hit:
+                if took:
+                    gone.append(no)
+                for q, qf in hit:
+                    diff = [w for w, bad in (("SET", (q["set_raw"] or "").strip() != (r["set_raw"] or "").strip()), ("층", qf != fls)) if bad]
+                    if diff or not _hw_counts(q):
+                        say = (f"겹친 번호 {no}: 두 줄의 {'·'.join(diff)} 이 달라 확정하지 않음" if _hw_counts(q) else
+                               f"겹친 번호 {no}: 한 줄이 철물로 세지 않는 줄(SET·소속 확인)이라 번호를 빼지 않고 확정하지 않음")
+                        for x in (q, r):
+                            x["dup_hold"] = True
+                            if say not in x["issues"]:
+                                x["issues"].append(say)
+            held[k].append((r, fls))
+        if gone:
+            r["doors"], r["units"] = left, units
+            r["dup_note"] = f"번호 {', '.join(gone)} 은 목록의 다른 줄에서 세어 뺌(남은 번호 {left}개)"
+
+
 def _sc_door_spots(rows, plan_frames, frames):
     """(c) R현장식 층 묶음 줄(층 2개 이상)과 적용실에 층이 적힌 줄: 묶음 층을 나눠 그린 창호평면도마다 문 번호를 찾아 자리를 맞춘다.
     대표층은 창호평면도 제목에서 읽는다(창호 집계에 쓴 도곽, 확대평면도는 세지 않고 몇 곳인지만 적는다).
@@ -2029,7 +2307,7 @@ def _sc_door_spots(rows, plan_frames, frames):
         fl = [x for a in fl0 for x in (_fl_of(str(a)) or [str(a)])] or _fl_of(getattr(pf, "title", "") or "")
         if fl:
             pfs.append((pf, fl))
-    pids = {id(pf) for pf, _ in pfs}
+    pids = {id(whole(pf)) for pf, _ in pfs}
     others = [f for f in frames if id(f) not in pids and re.search(r"평면", getattr(f, "title", "") or "")
               and not re.search(r"일람|단면|입면", getattr(f, "title", "") or "")]
     cache = {}
@@ -2049,57 +2327,139 @@ def _sc_door_spots(rows, plan_frames, frames):
         room_fl = f"{int(fm_.group(1))}F" if fm_ else None
         if len(fls) < 2 and not room_fl:
             continue
-        if r.get("kind") != "번호":
+        nos_ = [r["no"]] if r.get("kind") == "번호" else _nos_safe(r)
+        if not nos_:
             r["sc_ev"] = {"apply": [], "ok": False, "text": "", "why": ["번호 범위 줄(문 번호를 하나씩 찾지 않음)"]}
             continue
-        why, parts, hits = [], [], []
-        cover = [(pf, fl) for pf, fl in pfs if set(fl) & set(fls)]
-        cc = Counter(a for pf, fl in cover for a in fl if a in fls)
-        miss = [a for a in fls if cc[a] != 1]
-        if miss:
-            why.append("묶음 층 중 창호평면도가 없거나 두 장 이상인 층: " + ", ".join(miss))
-        for pf, fl in cover:
-            if not set(fl) <= set(fls):
-                why.append(f"'{pf.title}' 의 층({fl[0]}~{fl[-1]})이 묶음 밖 층을 포함")
-            ts = nos(pf).get(r["no"], [])
-            parts.append(f"'{pf.title}'(도곽 {pf.index}, 제목의 층 {fl[0]}{'~' + fl[-1] if len(fl) > 1 else ''}) {len(ts)}곳")
-            if len(ts) > 1:
-                why.append(f"'{pf.title}' 에 {r['no']} 가 {len(ts)}곳")
-            elif ts:
-                hits.append((pf, fl, ts[0]))
-        apply = sorted({a for pf, fl, t in hits for a in fl}, key=floor_sort_key)
-        if len(hits) >= 2:
-            ref = max(hits, key=lambda h: len(h[1]))
-            for pf, fl, t in hits:
-                if pf is ref[0]:
-                    continue
-                T, _d = _align_light(pf, ref[0])
-                if T is None:
-                    why.append(f"'{pf.title}' 와 '{ref[0].title}' 위치 맞추기 안 됨")
-                    continue
-                X, Y = _tf(T, t.cx, t.cy)
-                sm = _scale(pf)[0]
-                own = math.hypot(X - ref[2].cx, Y - ref[2].cy) * sm
-                oth = min((math.hypot(X - u.cx, Y - u.cy) * sm for k, lst in nos(ref[0]).items() if k != r["no"] for u in lst), default=float("inf"))
-                parts.append(f"{fl[0]}→{ref[1][0]} 자리 차이 {own / 1000:.1f}m(가장 가까운 다른 문 번호 {oth / 1000:.1f}m)")
-                if own > SC_SAME_SPOT_MM or own > SC_SAME_SPOT_RATIO * oth:
-                    why.append(f"{fl[0]} 의 {r['no']} 글자가 {ref[1][0]} 의 같은 문 자리인지 불분명({own / 1000:.1f}m, 다른 번호 {oth / 1000:.1f}m)")
-        ext = sum(len(nos(f).get(r["no"], [])) for f in others)
-        if ext:
-            parts.append(f"확대평면도 등 다른 평면 도곽에도 {ext}곳(층 계산에 넣지 않음)")
+
+        def one(no):
+            why, parts, hits = [], [], []
+            cover = [(pf, fl) for pf, fl in pfs if set(fl) & set(fls)]
+            cc = Counter(a for pf, fl in cover for a in fl if a in fls)
+            miss = [a for a in fls if cc[a] != 1]
+            if miss:
+                why.append("묶음 층 중 창호평면도가 없거나 두 장 이상인 층: " + ", ".join(miss))
+            for pf, fl in cover:
+                if not set(fl) <= set(fls):
+                    why.append(f"'{pf.title}' 의 층({fl[0]}~{fl[-1]})이 묶음 밖 층을 포함")
+                ts = nos(pf).get(no, [])
+                parts.append(f"'{pf.title}'(도곽 {pf.index}, 제목의 층 {fl[0]}{'~' + fl[-1] if len(fl) > 1 else ''}) {len(ts)}곳")
+                if len(ts) > 1:
+                    why.append(f"'{pf.title}' 에 {no} 가 {len(ts)}곳")
+                elif ts:
+                    hits.append((pf, fl, ts[0]))
+            apply = sorted({a for pf, fl, t in hits for a in fl}, key=floor_sort_key)
+            if len(hits) >= 2:
+                ref = max(hits, key=lambda h: len(h[1]))
+                for pf, fl, t in hits:
+                    if pf is ref[0]:
+                        continue
+                    T, _d = _align_light(pf, ref[0])
+                    if T is None:
+                        why.append(f"'{pf.title}' 와 '{ref[0].title}' 위치 맞추기 안 됨")
+                        continue
+                    X, Y = _tf(T, t.cx, t.cy)
+                    sm = _scale(pf)[0]
+                    own = math.hypot(X - ref[2].cx, Y - ref[2].cy) * sm
+                    oth = min((math.hypot(X - u.cx, Y - u.cy) * sm for k, lst in nos(ref[0]).items() if k != no for u in lst), default=float("inf"))
+                    parts.append(f"{fl[0]}→{ref[1][0]} 자리 차이 {own / 1000:.1f}m(가장 가까운 다른 문 번호 {oth / 1000:.1f}m)")
+                    if own > SC_SAME_SPOT_MM or own > SC_SAME_SPOT_RATIO * oth:
+                        why.append(f"{fl[0]} 의 {no} 글자가 {ref[1][0]} 의 같은 문 자리인지 불분명({own / 1000:.1f}m, 다른 번호 {oth / 1000:.1f}m)")
+            ext = sum(len(nos(f).get(no, [])) for f in others)
+            if ext:
+                parts.append(f"확대평면도 등 다른 평면 도곽에도 {ext}곳(층 계산에 넣지 않음)")
+            exc = [x for x in (r.get("note"),) if x and re.search(r"층|해당", x)]
+            if exc:
+                why.append(f"비고 '{exc[0]}' 에 층 주기")
+            want = [room_fl] if room_fl else fls
+            if not why and apply != sorted(want, key=floor_sort_key):
+                why.append(f"문 번호가 있는 층({', '.join(apply) or '없음'})이 " + (f"적용실의 층({room_fl})" if room_fl else f"묶음 층({fls[0]}~{fls[-1]})") + " 과 다름")
+            ap_txt = (f"{apply[0]}~{apply[-1]} {len(apply)}개 층" if len(apply) > 1 else (apply[0] if apply else "없음"))
+            return why, parts, apply
+        if r.get("kind") == "번호":
+            why, parts, apply = one(r["no"])
+            text = "; ".join(parts)
+        else:                                       # v67 (x_h): 편 번호마다 같은 조건을 모두 통과해야 확정
+            got = [(no, *one(no)) for no in nos_]
+            bad = [(no, w) for no, w, _p, _a in got if w]
+            why = [f"{no}: {'; '.join(w)}" for no, w in bad[:4]] + ([f"그 밖 {len(bad) - 4}개 번호도 통과 못 함"] if len(bad) > 4 else [])
+            apply = sorted(set.intersection(*[set(a_) for _n, _w, _p, a_ in got]), key=floor_sort_key)
+            text = f"번호 {len(nos_)}개를 하나씩 대조해 {len(nos_) - len(bad)}개 통과; 예: {nos_[0]} — " + "; ".join(got[0][2])
         exc = [x for x in (r.get("note"),) if x and re.search(r"층|해당", x)]
-        if exc:
-            why.append(f"비고 '{exc[0]}' 에 층 주기")
-        want = [room_fl] if room_fl else fls
-        if not why and apply != sorted(want, key=floor_sort_key):
-            why.append(f"문 번호가 있는 층({', '.join(apply) or '없음'})이 " + (f"적용실의 층({room_fl})" if room_fl else f"묶음 층({fls[0]}~{fls[-1]})") + " 과 다름")
         ap_txt = (f"{apply[0]}~{apply[-1]} {len(apply)}개 층" if len(apply) > 1 else (apply[0] if apply else "없음"))
         r["sc_ev"] = {"apply": apply, "ok": not why, "why": why, "room_fl": room_fl,
-                      "text": "; ".join(parts) + (f"; 예외 주기: {exc[0]}" if exc else "; 예외 주기 없음") + f"; 문 번호가 있는 층 {ap_txt}"}
+                      "text": text + (f"; 예외 주기: {exc[0]}" if exc else "; 예외 주기 없음") + f"; 문 번호가 있는 층 {ap_txt}"}
+
+
+def _ringed(f, t):
+    """글 t 가 문 번호 표시(글을 감싼 원·네모, 또는 위아래를 같은 길이로 감싼 두 가로선 = 알약꼴) 안에 있는가. 크기는 모두 글자 높이로 잰다."""
+    h = max(t.y1 - t.y0, 1e-6)
+    if any(0.8 * h <= c[2] <= 6 * h and math.hypot(c[0] - t.cx, c[1] - t.cy) < c[2] * 0.9 for c in getattr(f, "circles", None) or ()):
+        return True
+    if any(r[0] < t.x0 and t.x1 < r[2] and r[1] < t.y0 and t.y1 < r[3] and r[3] - r[1] <= 6 * h and r[2] - r[0] <= 12 * h for r in getattr(f, "rects", None) or ()):
+        return True
+    H = [(min(a, c), max(a, c), (b + d) / 2) for a, b, c, d in f.segments if abs(b - d) < 1 and abs((b + d) / 2 - t.cy) < 2.5 * h
+         and min(a, c) < t.cx < max(a, c) and 0.5 * (t.x1 - t.x0) <= abs(a - c) <= 12 * h]
+    return any(u[2] < t.cy < d[2] and 0.8 * h <= d[2] - u[2] <= 4 * h and abs(u[0] - d[0]) < 0.1 * h and abs(u[1] - d[1]) < 0.1 * h for u in H for d in H)
+
+
+def _plan_spots(plans, fl, no):
+    """v65: 층 fl 의 창호평면도(창호 집계에 쓴 장. 확대평면도 등 다른 장은 보지 않는다)에 문 번호 no 가 찍힌 자리 수 → (수 또는 None, 설명).
+    같은 자리에 겹친 글은 하나로 세고, 숫자만 있는 번호('111')는 문 번호 표시(테두리) 안의 것만 센다."""
+    own = [(pf, fls) for pf, fls in plans if fl in fls]
+    if len(own) != 1:
+        return None, f"{fl} 창호평면도가 " + (f"{len(own)}장" if own else "없음")
+    pf, fls = own[0]
+    if fls != [fl]:
+        return None, f"'{pf.title}' 은 {fl} 만 그린 평면도가 아님"
+    out, bare = [], 0
+    for t in pf.texts:
+        if re.sub(r"\s", "", t.text) != no or any(math.hypot(t.cx - u.cx, t.cy - u.cy) < min(t.y1 - t.y0, u.y1 - u.y0) for u in out):
+            continue
+        if no.isdigit() and not _ringed(pf, t):
+            bare += 1
+        else:
+            out.append(t)
+    return len(out), f"'{pf.title}' 의 문 번호 자리" + (f", 테두리 없는 같은 숫자 {bare}곳은 세지 않음" if bare else "")
+
+
+def _has_no(cell, no, spread=False):
+    """문 번호 칸 글 cell('B112' 또는 범위 'B110~B115')에 문 번호 no 가 들어 있는가."""
+    m, k = SC_RANGE_RE.match(cell), DOOR_NO_RE2.match(no)
+    if cell == no or bool(m and k and k.group(1) == m.group(1) and k.group(2).isdigit() and int(m.group(2)) <= int(k.group(2)) <= int(m.group(4))):
+        return True
+    sp = _span(cell) if spread else None
+    return bool(sp and k and k.group(1) == sp[0] and k.group(2) in sp[1])
+
+
+def _sc_places(r, plans, rows):
+    """v65: 비고에 개소가 적힌 문 줄('갑종방화문, 2개소')의 문 수. 창호평면도의 번호 자리 수와 같을 때만 확정에 쓴다.
+    r["doors"] = 철물 계산에 쓰는 문 수, r["places_why"] = 확정하지 못하는 까닭("" 이면 지금 하던 대로), r["places_cmp"] = 평면도와 견준 글."""
+    r["doors"], r["places_why"], r["places_cmp"] = r["n"], "", ""
+    got, cnt = read_places(r["note"])
+    if got == "없음" or r["n"] is None:
+        return
+    at, raw, keep = f"{r['floor']} {r['no']}: ".lstrip(), (r["note"] or "").strip(), " (후보 수는 비고를 곱하지 않은 수)"
+    if got == "모름":
+        r["places_why"] = at + f"비고 '{raw}' 의 문 수를 정하지 못함" + keep
+    elif r["kind"] != "번호":
+        r["places_why"] = at + f"번호 범위와 비고 '{raw}' 가 같이 적혀 문 수를 못 정함" + keep
+    elif sum(1 for q in rows if (not _span_on(r.get("frame")) or _door_bld(q) == _door_bld(r))
+             and set(q["fls"]) & set(r["fls"]) and _has_no(q["no"], r["no"], _span_on(q.get("frame")))) > 1:
+        r["places_why"] = at + f"같은 층에 같은 번호가 여러 줄인데 비고 '{raw}' 가 적혀 문 수를 못 정함" + keep
+    elif not r["fls"]:
+        r["places_why"] = at + f"층을 읽지 못해 비고 '{raw}' 를 평면도의 번호 자리 수와 견주지 못함" + keep
+    elif len(r["fls"]) != 1:
+        r["places_why"] = at + f"층 묶음과 비고 '{raw}' 가 같이 적혀 층마다의 수인지 모두 합한 수인지 모름" + keep
+    else:
+        m, say = _plan_spots(plans, r["fls"][0], r["no"])
+        r["doors"], r["places_cmp"] = cnt, f"목록 {cnt} / 평면도 {'못 셈' if m is None else m}({say})"
+        if m != cnt:
+            r["places_why"] = at + f"비고 '{raw}' — " + r["places_cmp"]
 
 
 def _sc_hardware(frames, plan_counts):
-    """R현장식: 문일람표 문 번호 줄 × SET LIST. 문 번호 1줄 = 문 1개('A41~A54' 는 14개). 반환 dict 또는 None."""
+    """R현장식: 문일람표 문 번호 줄 × SET LIST. 문 번호 1줄 = 문 1개('A41~A54' 는 14개, 비고에 'N개소' 가 적힌 줄은 _sc_places). 반환 dict 또는 None."""
     hw = [f for f in frames if any(HW_SET_HDR.match(t.text) for t in f.texts)]
     dl = [f for f in frames if any(t.angle == 0 and DOOR_NO_HEAD2.match(re.sub(r"\s", "", t.text)) for t in f.texts)]
     if not hw or not dl:
@@ -2121,11 +2481,12 @@ def _sc_hardware(frames, plan_counts):
     # 창호 집계에 쓴 층별 평면도(plan_frames: (도곽, 층 튜플, 태그))와 제목에 '평면'이 든 다른 도곽(확대평면도 등)
     found = defaultdict(set)
     pfs, seen_ids = [], set()
-    for e in getattr(plan_counts, "plan_frames", None) or []:
+    for e in sides(plan_counts):      # v68 n14: 갈린 장은 자기 쪽 문 번호만
         pf, fl0 = (e[0], list(e[1]) if len(e) > 1 and e[1] else []) if isinstance(e, tuple) else (e, [])
         fl = [x for a in fl0 for x in (_fl_of(str(a)) or [str(a)])] or _fl_of(getattr(pf, "title", "") or "")
         pfs.append((pf, fl))
-        seen_ids.add(id(pf))
+        seen_ids.add(id(whole(pf)))
+    plans = list(pfs)
     for f in frames:
         tt = getattr(f, "title", "") or ""
         if id(f) not in seen_ids and re.search(r"평면", tt) and not re.search(r"일람|단면|입면", tt):
@@ -2177,6 +2538,11 @@ def _sc_hardware(frames, plan_counts):
         if len(lst) > 1:
             for r in lst:
                 r["issues"].append(f"같은 층 묶음에 문 번호 {no} 가 {len(lst)}번")
+    for r in rows:
+        _sc_places(r, plans, rows)
+        if r["places_why"]:
+            r["issues"].append(r["places_why"])
+    _sc_overlaps(rows)
     conf = defaultdict(float)
     cand = defaultdict(float)
     cand_why = defaultdict(set)
@@ -2184,7 +2550,7 @@ def _sc_hardware(frames, plan_counts):
     conf_src = defaultdict(lambda: defaultdict(float))
     if HW3_SC_EVID:
         try:
-            _sc_door_spots(rows, getattr(plan_counts, "plan_frames", None) or [], frames)
+            _sc_door_spots(rows, sides(plan_counts), frames)
         except Exception as ex:
             for r in rows:
                 if len(r.get("fls") or []) > 1:
@@ -2192,38 +2558,48 @@ def _sc_hardware(frames, plan_counts):
     for r in rows:
         s = r["set"]
         nf = len(r["fls"])
+        n = r["doors"]                    # 문 수. 확정·후보·SET별 문 수·플로어힌지 근거에 모두 이 수를 쓴다
+        tot = r.get("units", n * nf if n is not None else None)      # v67 (x_m): 겹친 번호를 뺀 문×층 수
+        if tot == 0 and r.get("dup_note") and not r.get("dup_hold"):
+            r["status"], r["why"], r["plan_cmp"] = "다른 줄에서 셈", "; ".join(r["issues"]), ""
+            continue
         ev = r.get("sc_ev")
         ev_txt = (" | 층별 근거: " + ev["text"] + ("" if ev["ok"] else " | 못 정한 이유: " + "; ".join(ev["why"]))) if ev else ""
-        only_room = bool(r["issues"]) and all(x.startswith("적용실 ") for x in r["issues"])
-        if (HW3_SC_PROMOTE and only_room and ev and ev["ok"] and ev.get("room_fl") and s is not None and r["n"] is not None):
+        only_room = bool(r["issues"]) and not r["places_why"] and all(x.startswith("적용실 ") for x in r["issues"])
+        if (HW3_SC_PROMOTE and only_room and not r.get("dup_hold") and ev and ev["ok"] and ev.get("room_fl") and s is not None and n is not None):
             # A30·A31 처럼 적용실에 층이 적힌 문: 그 층 창호평면도에만 문 번호가 한 번 있으면 그 층 1배로 확정
             r["status"] = f"확정({ev['room_fl']} 1개 층: 적용실의 층, 그 층 창호평면도에만 문 번호)"
             r["why"] = "; ".join(r["issues"]) + " → 묶음 층 창호평면도를 대조해 그 층에만 있음을 확인"
             r["plan_cmp"] = ev["text"]
             for it in sets[s]["items"]:
-                conf[_hw_item_key(it)] += it[0] * r["n"]
-                conf_src[_hw_item_key(it)][s] += r["n"]
+                conf[_hw_item_key(it)] += it[0] * n
+                _fhc(r, _hw_item_key(it), it[0] * n)
+                conf_src[_hw_item_key(it)][s] += n
             continue
-        if r["issues"] and (s is None or r["n"] is None or r["mem"] != "확실" or any("번" in x and "같은 층" in x for x in r["issues"])):
+        if r["issues"] and (s is None or n is None or r["mem"] != "확실" or r["places_why"] or r.get("dup_hold") or any("번" in x and "같은 층" in x for x in r["issues"])):
             r["status"], r["why"] = ("못 읽음" if s is None else "확인 필요"), "; ".join(r["issues"])
-            r["plan_cmp"] = ev_txt[3:] if ev_txt else ""
-            if s is not None and r["n"] is not None and r["mem"] == "확실":
+            r["plan_cmp"] = ev_txt[3:] if ev_txt else r["places_cmp"]
+            if s is not None and n is not None and r["mem"] == "확실" and tot != 0:
                 for it in sets[s]["items"]:
-                    cand[_hw_item_key(it)] += it[0] * r["n"] * nf
+                    cand[_hw_item_key(it)] += it[0] * tot
                     cand_why[_hw_item_key(it)].add("; ".join(r["issues"]))
             continue
         fnd = found.get(r["no"], set())
+        nos_ = _nos_safe(r)                         # v67 (x_h): 범위 줄은 편 번호가 모두 있는 층
+        if nos_:
+            fnd = set.intersection(*[set(found.get(x, set())) for x in nos_])
         if nf == 1:
             if r["fls"][0] in fnd:
-                r["status"], r["why"], r["plan_cmp"] = "확정", "", f"평면도 {r['fls'][0]} 에 문 번호 있음"
+                r["status"], r["why"], r["plan_cmp"] = "확정", "", f"평면도 {r['fls'][0]} 에 문 번호 있음" + (f". {r['places_cmp']}" if r["places_cmp"] else "")
                 for it in sets[s]["items"]:
-                    conf[_hw_item_key(it)] += it[0] * r["n"]
-                    conf_src[_hw_item_key(it)][s] += r["n"]
+                    conf[_hw_item_key(it)] += it[0] * n
+                    _fhc(r, _hw_item_key(it), it[0] * n)
+                    conf_src[_hw_item_key(it)][s] += n
             else:
                 r["status"], r["plan_cmp"] = "확인 필요", (f"평면도 {r['fls'][0]} 에서 문 번호 못 찾음" + (f"(다른 층 {', '.join(sorted(fnd))} 에 있음)" if fnd else ""))
                 r["why"] = r["plan_cmp"]
                 for it in sets[s]["items"]:
-                    cand[_hw_item_key(it)] += it[0] * r["n"]
+                    cand[_hw_item_key(it)] += it[0] * n
                     cand_why[_hw_item_key(it)].add(r["why"])
         elif HW3_SC_PROMOTE and ev and ev["ok"] and set(ev["apply"]) == set(r["fls"]):
             # (c) 묶음 층을 나눠 그린 창호평면도마다 같은 자리에 문 번호가 한 번씩 → 층수 배 확정
@@ -2231,8 +2607,9 @@ def _sc_hardware(frames, plan_counts):
             r["why"] = f"'{r['floor']}' 묶음 = {nf}개 층. 창호평면도마다 같은 자리에 문 번호가 한 번씩 있음"
             r["plan_cmp"] = ev["text"]
             for it in sets[s]["items"]:
-                conf[_hw_item_key(it)] += it[0] * r["n"] * nf
-                conf_src[_hw_item_key(it)][s] += r["n"] * nf
+                conf[_hw_item_key(it)] += it[0] * tot
+                _fhc(r, _hw_item_key(it), it[0] * tot)
+                conf_src[_hw_item_key(it)][s] += tot
         else:
             inb = sorted(fnd & set(r["fls"]))
             r["status"] = f"{nf}배 후보(층별 적용 확인 필요)"
@@ -2240,7 +2617,11 @@ def _sc_hardware(frames, plan_counts):
                                                           ("층별 근거는 맞으나 확정 단계를 끔" if ev["ok"] else "층별 자리 대조를 통과 못 함: " + "; ".join(ev["why"])))
             r["plan_cmp"] = ev["text"] if ev else (f"평면도 {', '.join(inb)} 에 문 번호 있음" if inb else "묶음 층의 평면도에서 문 번호 못 찾음")
             for it in sets[s]["items"]:
-                cand16[_hw_item_key(it)] += it[0] * r["n"] * nf
+                cand16[_hw_item_key(it)] += it[0] * tot
+    for r in rows:                                  # v67 (x_m): 줄 메모(뺀 번호, 못 편 번호)
+        for say in (r.get("dup_note"), r.get("nos_err")):
+            if say:
+                r["why"] = "; ".join(x for x in (r.get("why"), say) if x)
     covered = {r["ref"] for r in rows if r["ref"] and r["set"]}
     return {"kind": "R현장식(문일람표 문 번호 × SET LIST)", "sets": sets, "rows": rows, "conf": conf, "conf_src": conf_src,
             "cand": cand, "cand_why": cand_why, "cand16": cand16, "mism": [], "covered": covered, "conflict": conflict,
@@ -2264,6 +2645,54 @@ def hardware_set_read(frames, plan_counts):
     return res
 
 
+def confirm_rows(res, picks):
+    """v63: 평면도 수와 도어일람표 수만 달라 '확인 필요' 였던 문 줄들을 확정으로 옮긴다(bigframe_doors.hardware_doors 가 문짝을 그림에서 모두 확인한 줄만).
+    picks = [(문 줄, 새 판정 글, 이유 글)]. 바뀔 합계와 문 줄을 모두 사본에서 계산한 뒤 한꺼번에 바꾼다. 하나라도 맞지 않거나 도중에 오류가 나면 아무것도 바뀌지 않는다."""
+    new = {"cand": dict(res["cand"]), "conf": dict(res["conf"]), "cand_why": {k: set(v) for k, v in res["cand_why"].items()},
+           "conf_src": {k: defaultdict(float, v) for k, v in res["conf_src"].items()}}
+    cand, conf, why_, src = new.values()
+    mism, big, rows = list(res["mism"]), {s: list(v) for s, v in (res.get("big_doors") or {}).items()}, []
+    for r, status, why in picks:
+        s = res["sets"].get(r.get("set")) or {}
+        if r.get("status") != "확인 필요" or not s.get("items") or not isinstance(r.get("qty"), int):
+            raise ValueError(f"확정으로 옮길 수 없는 문 줄: {'/'.join(r.get('codes') or [])} {r.get('status')}")
+        old = f"{'/'.join(r['codes'])} [{r['floor']}] {r['why']}"
+        if old not in mism:
+            raise ValueError(f"문 수가 다른 부호 목록에 없는 문 줄: {old}")
+        mism.remove(old)
+        nr = dict(r, status=status, why=why)
+        for it in s["items"]:
+            k, v = _hw_item_key(it), it[0] * r["qty"]
+            cand[k] = cand.get(k, 0) - v
+            if cand[k] < -1e-6:
+                raise ValueError(f"후보 합계보다 많이 옮기려 함: {k}")
+            why_.get(k, set()).discard(old)
+            conf[k] = conf.get(k, 0) + v
+            _fhc(nr, k, v)
+        for k in {_hw_item_key(it): 1 for it in s["items"]}:
+            src.setdefault(k, defaultdict(float))[r["set"]] += r["qty"]
+        big.setdefault(r["set"], []).append(("/".join(r["codes"]), r["qty"]))
+        rows.append((r, nr))
+    new["cand"] = {k: v for k, v in cand.items() if v >= 1e-6}
+    for k, v in new.items():
+        res[k].clear()
+        res[k].update(v)
+    res["mism"][:], res["big_doors"] = mism, big
+    for r, nr in rows:
+        r.update(nr)
+
+
+def _count_note(res, src):
+    """확정 줄의 문 수가 어디서 온 것인지. src = {SET: 문 수}."""
+    if str(res.get("kind") or "").startswith("R현장식"):
+        return "문 수는 그 층 창호평면도에 문 번호가 있는 줄만(비고에 개소가 적힌 줄은 평면도의 번호 자리 수가 같은 것만)"
+    bd = [x for s in sorted(src) for x in (res.get("big_doors") or {}).get(s, [])]
+    if not bd:
+        return "문 수는 평면도와 맞은 것만"
+    return (f"문 수는 평면도와 맞은 것 {sum(src.values()) - sum(n for _, n in bd):g}짝과, 평면도에는 틀 하나로 적힌 부호 {len(bd)}개 {sum(n for _, n in bd):g}짝"
+            f"(일람표 그림의 문짝 수 = 도어일람표, 평면도 문 자리는 대조하지 않음: " + ", ".join(f"{c} {n:g}" for c, n in bd) + ")")
+
+
 def hardware_set_rows(res):
     """금속물량 '철물' 줄 [{구분, 항목, 규격, 단위, 수량, 근거}]. 확정 / 확인 필요 / 후보 / 못 읽은 줄을 따로 낸다(못 읽은 것은 0 이 아니라 수량 비움)."""
     if not res:
@@ -2277,7 +2706,7 @@ def hardware_set_rows(res):
             src = res["conf_src"][k]
             out.append({"구분": "철물", "항목": k[0], "규격": spec(k), "단위": HW_ITEM_UNIT, "수량": round(res["conf"][k], 3),
                         "근거": f"{res['kind']}. SET별 문 수: " + ", ".join(f"SET {s} {n:g}" for s, n in sorted(src.items()))
-                        + f". 문 수는 평면도와 맞은 것만. {HW_UNIT_NOTE}"})
+                        + f". {_count_note(res, src)}. {HW_UNIT_NOTE}"})
     for k in keys:
         if res["cand"].get(k):
             out.append({"구분": "철물", "항목": f"{k[0]} (확인 필요)", "규격": spec(k), "단위": HW_ITEM_UNIT, "수량": None,
@@ -2354,6 +2783,7 @@ LANDMARK_APART_MM = 3000.0    # 공통 표식 두 곳이 떨어져 있어야 하
 
 def _spot(kind, f, x, y, content, verdict, label, extra=None):
     """금속 확인 자리 하나. x, y 는 도곽 f 의 도면 좌표(화면좌표)."""
+    f = getattr(f, "mf_parent", None) or f       # v46 (2): 층별로 나눈 조각이면 자리는 원래 도곽 기준으로 적는다
     try:
         x0, y0, x1, y1 = f.bounds
         px = (x - x0) / max(x1 - x0, 1e-9) * 100
@@ -2697,7 +3127,7 @@ def _plan_targets(ctx, f, all_frames):
         t_ = re.sub(r"\s", "", getattr(g, "title", "") or "")
         if not (re.search(r"창호.*(평면|부호|안내)|부호도", t_) or (classify is not None and classify(g) == "tagplan")):
             continue
-        tg = find_tags(g)
+        tg = find_tags(g, probe=True)
         if tg:
             out.append((g, [(t[0], (t[3].cx + t[4].cx) / 2, (t[3].cy + t[4].cy) / 2) for t in tg]))
     return out[:3]
@@ -3114,7 +3544,12 @@ def _divider_marks_rows(ctx, all_frames, per, by_code, hwmap, sc_doors, v26_head
     got_chk = [r for r in conf if r["info"]["line"] == "chk"]
     blank = [r for r in conf if r["info"]["line"] is None]
     dbl = (" 이 현장은 재료분리대 레이어 사각형도 있어 같은 문을 두 번 셀 수 있으므로 합계(수량)에는 넣지 않음(확인 필요)." if has_rects else "")
-    for lst, name, spec in ((got_fh, "재료분리대 (플로어힌지 문, 글자·기호 표시)", "일람표 폭−문틀×2−플로어힌지"),
+    djm = DIV_JARYO
+    firm = bool(djm and djm.get("표시된문_수량", True) and not has_rects)          # v67: 표시가 있는 문(방화문 제외)은 수량
+    no_fh = [r for r in got_chk if firm and r["info"].get("fhk") in ("none_set", "none_row", "other")]   # 힌지 없음이 확인된 문
+    got_chk = [r for r in got_chk if not any(r is x for x in no_fh)]
+    for lst, name, spec in ((got_fh, "재료분리대 (플로어힌지 문, 도면 표시)" if firm else "재료분리대 (플로어힌지 문, 글자·기호 표시)", "일람표 폭−문틀×2−플로어힌지"),
+                            (no_fh, "재료분리대 (표시된 문, 힌지 없음)", "일람표 폭−문틀×2(힌지 안 뺌)"),
                             (got_chk, "재료분리대 (확인 필요, 글자·기호 표시)", "일람표 폭−문틀×2(힌지 안 뺌)")):
         if not lst:
             continue
@@ -3126,7 +3561,9 @@ def _divider_marks_rows(ctx, all_frames, per, by_code, hwmap, sc_doors, v26_head
         flm = [f"{_mark_label(r)} ×{nfl(r)}층" for r in lst if nfl(r) > 1]
         rows.append({"구분": "재료분리대", "항목": name + (" (레이어와 겹칠 수 있음, 확인 필요)" if has_rects and "확인 필요" not in name else ""),
                      "규격": spec, "단위": "M", "수량": None if has_rects else _m(tot),
-                     "근거": "문마다(같은 문 묶음): " + "; ".join(ev)
+                     "근거": (f"자료 추정 기준(근거: {djm.get('근거')}) / 문 종류로 가르지 않고 도면 표시가 있는 문(방화문 제외) / "
+                              if firm and lst is not got_chk else "")
+                             + "문마다(같은 문 묶음): " + "; ".join(ev)
                              + (f". 여러 층 도곽이라 층수만큼 곱한 표시: {', '.join(flm)}" if flm else "")
                              + f". 힌지 하나당 {HL}mm(rules.json 재료분리대, 임시값). 문틀 두께는 그 문 일람표 칸의 문틀 규격 글자 앞 숫자(회사 기준 5-2, 2026-11-28)." + dbl
                              + " 표시 위치: " + "; ".join(_mark_label(r) for r in lst)})
@@ -3188,6 +3625,8 @@ def _divider_marks_rows(ctx, all_frames, per, by_code, hwmap, sc_doors, v26_head
 
 def divider_rows(frames, plan_counts, items, rules):
     """재료분리대 줄. [{구분, 항목, 규격, 단위, 수량, 근거}]"""
+    global DIV_JARYO
+    DIV_JARYO = _div_jaryo(rules)
     R = (rules or {}).get("재료분리대", {}) or {}
     HL = R.get("플로어힌지_길이_mm", 307)
     plan_frames = getattr(plan_counts, "plan_frames", []) or []
@@ -3207,6 +3646,7 @@ def divider_rows(frames, plan_counts, items, rules):
         hwnote = f"하드웨어 일람표 읽기 실패: {ex}"
     fh_grp, chk_grp, fire_grp = defaultdict(int), defaultdict(int), defaultdict(int)   # (층, 부호, 길이, 힌지수/사유) → 개수
     fh_tot = chk_tot = 0.0
+    dj = _div_jaryo(rules)                                        # v67 '자료추정'.'재료분리대' (꺼지면 None)
     fire_n = 0
     frame_notes = []
     mult_note = []
@@ -3340,6 +3780,22 @@ def divider_rows(frames, plan_counts, items, rules):
             ev.append(f"{flb} {code} {_fmt(L)}−{HL}×{nh}={_fmt(L - HL * nh)} ×{n}" + (f"×{n_fl}층" if n_fl > 1 else "") + f" ({src})")
         rows.append({"구분": "재료분리대", "항목": "재료분리대 (플로어힌지 문)", "규격": "레이어 사각형(문틀 안쪽 폭)−플로어힌지", "단위": "M",
                      "수량": _m(fh_tot), "근거": "; ".join(ev) + f". 힌지 하나당 {HL}mm(rules.json 재료분리대, 임시값)"})
+    if dj and dj.get("표시된문_수량", True):
+        # v67: 문이 확정되고 방화문이 아니고 플로어힌지가 없는 것으로 읽힌 사각형 = 도면에 그려진 재료분리대(안쪽 폭 그대로)
+        nofh = {k: v for k, v in chk_grp.items() if k[4].startswith(("하드웨어 일람표 SET", "일람표 철물에 다른 힌지만"))}
+        if nofh:
+            try:
+                tot_n = sum(k[3] * v * k[1] for k, v in nofh.items())
+                ev = [f"{k[0]} {k[2]} {_fmt(k[3])} ×{v}" + (f"×{k[1]}층" if k[1] > 1 else "") + f" [{k[4]}]" for k, v in sorted(nofh.items(), key=lambda a: _key(a[0]))]
+                new_row = {"구분": "재료분리대", "항목": "재료분리대 (표시된 문, 힌지 없음)", "규격": "레이어 사각형(문틀 안쪽 폭 그대로)", "단위": "M",
+                           "수량": _m(tot_n), "근거": f"자료 추정 기준(근거: {dj.get('근거')}) / 도면에 그려진 문 밑 재료분리대, 방화문 제외: " + "; ".join(ev)}
+            except Exception:
+                new_row = None                      # 새 판독이 안 되면 앞 버전 줄 그대로
+            if new_row:
+                for k in nofh:
+                    del chk_grp[k]
+                chk_tot -= tot_n
+                rows.append(new_row)
     if chk_grp:
         ev = []
         for k in sorted(chk_grp, key=_key):
@@ -3393,8 +3849,54 @@ def divider_rows(frames, plan_counts, items, rules):
                      "근거": f"{ex} {traceback.format_exc().splitlines()[-3:]}"})
     if not rows:
         rows.append({"구분": "재료분리대", "항목": "재료분리대 (평면도에서 표시 못 찾음, 확인 필요)", "규격": "", "단위": "M", "수량": None,
-                     "근거": f"평면 종류 도곽 {len(ctx.frames)}장에서 재료분리대 레이어 사각형·글자·'재' 기호를 못 찾음 (도면에 없다는 뜻은 아님)"})
+                     "근거": f"평면 종류 도곽 {len({id(getattr(_f, 'mf_parent', None) or _f) for _f in ctx.frames})}장에서 재료분리대 레이어 사각형·글자·'재' 기호를 못 찾음 (도면에 없다는 뜻은 아님)"})
+        dj_ = DIV_JARYO
+        if dj_ and dj_.get("표시없으면_힌지문_후보", True):
+            try:
+                r_ = _div_fh_candidates(items, hwmap, sc_doors, HL, dj_)
+                if r_:
+                    rows.append(r_)
+            except Exception as ex:
+                rows.append({"구분": "재료분리대", "항목": "재료분리대 후보 (플로어힌지 문, 읽기 실패, 확인 필요)", "규격": "", "단위": "M", "수량": None, "근거": str(ex)})
     return rows
+
+
+DIV_JARYO = None
+
+
+def _div_jaryo(rules):
+    """v67 '자료추정'.'재료분리대' 설정(꺼져 있으면 None)."""
+    J = (rules or {}).get("자료추정")
+    if not isinstance(J, dict) or not J.get("사용"):
+        return None
+    r = J.get("재료분리대")
+    return r if isinstance(r, dict) and r.get("사용", True) else None
+
+
+def _div_fh_candidates(items, hwmap, sc_doors, HL, dj):
+    """표시가 하나도 없는 현장: 플로어힌지가 확인된 문(방화문 제외)의 재료분리대 길이를 후보로만."""
+    by_code = {it.code: it for it in items}
+    by_codes = defaultdict(list)
+    for it in items:
+        by_codes[it.code].append(it)
+    got, blank, tot = [], [], 0.0
+    for it in items:
+        if not it.qty or _is_fire(it):
+            continue
+        hw = _hw_text(it)[0]
+        if not (FH_RE.search(hw) or (hwmap.get(it.code) and hwmap[it.code][1])):
+            continue
+        d = _door_info(it.code, by_code, hwmap, sc_doors, by_codes, HL)
+        if d["L"] is not None:
+            got.append(f"{it.code} {_fmt(d['L'])} × {it.qty:g}")
+            tot += d["L"] * it.qty
+        else:
+            blank.append(f"{it.code} × {it.qty:g}({d['why'][:40]})")
+    if not (got or blank):
+        return None
+    return {"구분": "재료분리대", "항목": "재료분리대 후보 (플로어힌지 문, 도면 표시 없음)", "규격": "일람표 폭−문틀×2−플로어힌지", "단위": "M", "수량": None,
+            "근거": "도면에 재료분리대 표시가 없어 수량으로 넣지 않음. " + (f"플로어힌지 문 길이 후보 합 {_m(tot)}m: " + "; ".join(got) if got else "플로어힌지 문 가운데 길이를 낸 것 없음")
+                    + (" / 길이 못 낸 문: " + "; ".join(blank) if blank else "")}
 
 
 def _floor_code(flb):
@@ -3636,8 +4138,14 @@ def _trench_kind(s):
     return "트렌치(종류 없음)"
 
 
-def _trench_texts(f):
-    """도곽 f 의 트렌치 글자: ([(종류, W 또는 None, 글자)], 토목·조경 수, 상세 참조 수)"""
+def _tr_deleted(s):
+    """v46 (7): 삭제 대상이 트렌치로 명시된 개정 주기면 True ('● 오픈트렌치 삭제/2024.04.23.')."""
+    return bool(TR_DEL and TR_DEL_RE.match(s or ""))
+
+
+def _trench_texts(f, deleted=None, mixed=None):
+    """도곽 f 의 트렌치 글자: ([(종류, W 또는 None, 글자)], 토목·조경 수, 상세 참조 수)
+    v46 (7): 트렌치 삭제 개정 주기는 빼고 deleted 목록에 글을 담는다. '삭제' 가 섞인 다른 글은 그대로 세고 mixed 에 담는다."""
     out, civil, det = [], 0, 0
     for t in f.texts:
         s = t.text.strip()
@@ -3649,6 +4157,12 @@ def _trench_texts(f):
         if "상세" in s:
             det += 1
             continue
+        if _tr_deleted(s):
+            if deleted is not None:
+                deleted.append(s)
+            continue
+        if TR_DEL and mixed is not None and TR_DEL_MIX_RE.search(s):
+            mixed.append(s)
         m = W_RE.search(s)
         w = int(m.group(1)) if m else None
         if w is None:
@@ -4031,7 +4545,34 @@ class _TGraph:
                 A[u].append((v, k)); A[v].append((u, k))
         return A
 
+    def _near(self, p):
+        """점 p 에서 tol 안인 직선 번호(오름차순). 점마다 한 번만 훑는다. 경계 상자는 넓게 거르기만, 판정은 _pt_seg."""
+        memo = self.__dict__.get("_near_memo")
+        if memo is None:
+            big = max((abs(v) for a, b in self.lines for v in (a[0], a[1], b[0], b[1])), default=0.0)
+            pad = self.tol * 1.001 + 1e-5 + 1e-12 * big          # 좌표가 크면 끝자리 오차도 크다
+            self._boxes = [(min(a[0], b[0]) - pad, min(a[1], b[1]) - pad, max(a[0], b[0]) + pad, max(a[1], b[1]) + pad, (a[0], a[1], b[0], b[1]))
+                           for a, b in self.lines]
+            memo = self._near_memo = {}                          # 상자를 다 만든 뒤에(도중 오류 때 반쪽 상태가 남지 않게)
+        got = memo.get(p)
+        if got is None:
+            x, y = p[0], p[1]
+            got = memo[p] = [(i, s_) for i, (x0, y0, x1, y1, s_) in enumerate(self._boxes)
+                             if not (x < x0 or x > x1 or y < y0 or y > y1) and _pt_seg(x, y, s_) <= self.tol]
+        return got
+
     def covered(self, p, q):
+        """p, q 가 함께 올라 있는 첫 직선 번호(없으면 None)."""
+        try:
+            near = self._near(p)
+        except Exception:
+            return self._covered_all(p, q)
+        for i, s_ in near:
+            if _pt_seg(q[0], q[1], s_) <= self.tol:
+                return i
+        return None
+
+    def _covered_all(self, p, q):
         for i, (a, b) in enumerate(self.lines):
             s_ = (a[0], a[1], b[0], b[1])
             if _pt_seg(p[0], p[1], s_) <= self.tol and _pt_seg(q[0], q[1], s_) <= self.tol:
@@ -4074,14 +4615,14 @@ def _tt_rects(G, min_mm=50.0, max_mm=6000.0):
         return (ux, uy), res
     for n in range(len(P)):
         rays = [ray(n, k) for _, k in A[n]]
+        # 변 길이가 범위 밖인 점은 미리 뺀다(순서 그대로)
+        rays = [(u, [(a, d) for a, d in r if min_mm <= d * s <= max_mm]) for u, r in rays]
         for (u1, r1) in rays:
             for (u2, r2) in rays:
                 if abs(u1[0] * u2[0] + u1[1] * u2[1]) > 1e-4 or (u1[0] * u2[1] - u1[1] * u2[0]) <= 0:
                     continue
                 for a, da in r1:
                     for b, db in r2:
-                        if not (min_mm <= da * s <= max_mm and min_mm <= db * s <= max_mm):
-                            continue
                         cn = (P[n][0] + u1[0] * da + u2[0] * db, P[n][1] + u1[1] * da + u2[1] * db)
                         if G.covered(P[a], cn) is None or G.covered(P[b], cn) is None:
                             continue
@@ -4322,7 +4863,26 @@ def _tt_verdict(tr):
     return f"갈림 {nb}곳, 끊긴 끝 {ne}곳" if nb else f"끊긴 끝 {ne}곳"
 
 
-def _trench_follow(ctx, frames_texts):
+LAST_TREN = []          # v67: 레이어 이름 트렌치로 수량을 낸 (도곽, 선, 축척) — 그림 확인용
+LAST_PROMOTED = []      # v67: 지시선 덩어리에서 수량을 낸 (도곽, G, 덩어리, mm) — 그림 확인용
+
+
+def _trench_follow(ctx, frames_texts, r67=None):
+    """_trench_follow_run 을 부름. v67 판독에서 오류가 나면 전역 목록을 비우고 앞 버전 방식 그대로."""
+    LAST_TREN.clear()
+    LAST_PROMOTED.clear()
+    if r67 is not None:
+        try:
+            return _trench_follow_run(ctx, frames_texts, r67)
+        except Exception as ex_:
+            LAST_TREN.clear()
+            LAST_PROMOTED.clear()
+            rows, spots, notes, summ = _trench_follow_run(ctx, frames_texts, None)
+            return rows, spots, notes, summ + f" (v67 지시선 판독 실패, 앞 방식으로: {ex_})"
+    return _trench_follow_run(ctx, frames_texts, None)
+
+
+def _trench_follow_run(ctx, frames_texts, r67=None):
     """v31 글자 지시선 따라가기 (후보만). frames_texts: [(도곽, [(글자, 종류, W)])].
     반환 (줄들, 확인 자리들, {id(글자): 안내 글}, 요약 글)."""
     need = [f for f, lst in frames_texts if lst]
@@ -4361,10 +4921,83 @@ def _trench_follow(ctx, frames_texts):
         else:
             groups[hit].append(r)
     rows, spots, notes = [], [], {}
+    # v67 (자료추정.트렌치_지시선): 레이어 이름 트렌치 → 그 레이어 줄 / 조건을 다 갖춘 덩어리 → '지시선이 닿은 구간만' 수량
+    LAST_PROMOTED.clear()
+    used_layers, held, promo, in_layer = set(), {}, [], []
+    if r67 is not None:
+        from . import tren67 as T67
+        lr, used_layers = T67.layer_rows(ctx, recs, r67)
+        rows += lr
+        covered = {x for f_, _, _ in LAST_TREN if id(f_) in ctx.info for x in ctx.info[id(f_)]["fl"]}
+        rest = []
+        for gr in groups:
+            lay = gr[0]["layer"]
+            gfl = set(ctx.info[id(gr[0]["f"])]["fl"]) if id(gr[0]["f"]) in ctx.info else set()
+            if lay in used_layers and (not covered or not gfl or gfl & covered):
+                in_layer.append(gr)          # 후보 줄은 만들지 않지만 닿은 닫힌 사각형(그레이팅 추정)은 남김
+                continue
+            if TRENCH_LAYER.search(lay):
+                rest.append(gr)
+                continue
+            try:
+                L, why = T67.judge(ctx, gr, layers, r67.get("_jog_mm", 200.0))
+            except Exception as ex_:
+                L, why = None, f"판정 실패: {ex_}"
+            if L is None:
+                held[id(gr)] = why
+                rest.append(gr)
+            else:
+                promo.append((gr, L, why))
+        # 같은 층의 건축 평면도에서 올린 것이 있으면 확대·부분 도면의 덩어리는 올리지 않음(같은 트렌치일 수 있음)
+        floors_of = lambda g_: set(ctx.info[id(g_[0]["f"])]["fl"]) or {None}
+        base_fl = {x for g_, _, _ in promo if T67.is_base_plan(g_[0]["f"]) for x in floors_of(g_)}
+        for item in list(promo):
+            if not T67.is_base_plan(item[0][0]["f"]) and floors_of(item[0]) & base_fl:
+                promo.remove(item)
+                held[id(item[0])] = "같은 층 건축 평면도에서 센 것이 있는 확대·부분 도면"
+                rest.append(item[0])
+        groups = rest
+    counted = []                                       # (층, mm, 도곽): 같은 층을 다시 그린 도곽의 같은 길이(3% 안)는 한 번
+    bytyp = defaultdict(list)
+    for gr, L, why in promo:
+        bytyp[(gr[0]["kind"], gr[0]["W"])].append((gr, L, why))
+    for (kind, W), lst in sorted(bytyp.items(), key=lambda a: (a[0][0], a[0][1] or 0)):
+        ev, tot, more = [], 0.0, False
+        for gr, L, why in sorted(lst, key=lambda a: len(ctx.info[id(a[0][0]["f"])]["fl"])):
+            r0 = gr[0]
+            f = r0["f"]
+            fls = list(ctx.info[id(f)]["fl"]) or [None]
+            new = [x for x in fls if not any(a == x and b != id(f) and abs(L - c) <= 0.03 * max(L, c) for a, c, b in counted)]
+            if not new:
+                ev.append(f"{_ftitle(f)} 글자 '{r0['t'].text.strip()[:30]}' {_fmt(L)}mm 는 같은 층의 다른 도곽과 같은 길이라 다시 세지 않음")
+                continue
+            counted += [(x, L, id(f)) for x in fls]
+            nfl = len(new)
+            tot += L * nfl
+            LAST_PROMOTED.append((f, r0["G"], r0["tr"], L, r0["tip"], r0["s"]))
+            typ = any(re.search(r"TYP", x["t"].text, re.I) for x in gr)
+            more = more or typ
+            ev.append(f"{_ftitle(f)} 글자 '{r0['t'].text.strip()[:30]}' / 레이어 {r0['layer']} / {_fmt(L)}mm" + (f"×{nfl}층" if nfl > 1 else "")
+                      + f" ({why})" + (" (TYP 표기: 같은 트렌치가 더 있을 수 있음)" if typ else ""))
+        unread = [x for x in recs if x["status"] != "닿음" and x["W"] == W and x["kind"] == kind]
+        if not tot:
+            continue
+        note = (f" 전체 길이는 이보다 김(" + ("TYP 표기, " if more else "") + (f"닿은 곳을 못 정한 글 {len(unread)}개" if unread else "지시선이 닿은 곳만") + ")")
+        rows.append({"구분": "트렌치", "항목": f"{kind} W{W} · 지시선이 닿은 구간만, 일부 (확인 필요)", "규격": f"W={W} / 지시선이 닿은 구간만",
+                     "단위": "M", "수량": _m(tot),
+                     "근거": f"자료 추정 기준(근거: {r67.get('근거')}; 확신 보통~낮음) / 지시선 끝이 닿은 선을 같은 레이어로 따라간 구간만." + note + ": " + "; ".join(ev)})
     bykind = defaultdict(list)
     for k, gr in enumerate(groups, 1):
         bykind[(gr[0]["kind"], gr[0]["W"])].append((k, gr))
     grat = []
+    for k, gr in enumerate(in_layer, len(groups) + 1):
+        r0 = gr[0]
+        f, G, tr, W = r0["f"], r0["G"], r0["tr"], r0["W"]
+        if W:
+            comp_pts = [G.nodes[n] for n in set(u for e in tr["es"] for u in G.edges[e][:2])]
+            for poly, w, l, sh in tr["det"]:
+                if abs(w - W) <= 2 and l >= 3 * w and any(_tt_on_poly(p, poly, G.tol) for p in comp_pts):
+                    grat.append((k, f, poly, w, l))
     for (kind, W), lst in sorted(bykind.items(), key=lambda a: (a[0][0], a[0][1] or 0)):
         label = f"{kind} " + (f"W{W}" if W else "(W 없음)") + " (글자 지시선 근거, 후보·확인 필요)"
         ev = []
@@ -4409,7 +5042,8 @@ def _trench_follow(ctx, frames_texts):
                       + f" / 지시선: {r0['mode']} / 끝이 닿은 선 레이어 {r0['layer']} / 따라간 덩어리 {_fmt(L0)}mm({_m(L0)}m)"
                       + f" / 판정: {_tt_verdict(tr)}"
                       + (f" / 떼어 낸 닫힌 사각형: " + ", ".join(f"{a} {n}개" for a, n in sorted(det_all.items())) if det_all else "")
-                      + (f" (그중 선이 들어갔다 나오는 도형 {', '.join(fig_txt)})" if fig_txt else "") + sump_txt + caution)
+                      + (f" (그중 선이 들어갔다 나오는 도형 {', '.join(fig_txt)})" if fig_txt else "") + sump_txt + caution
+                      + (f" / 수량으로 안 올린 까닭: {held[id(gr)]}" if id(gr) in held else ""))
             for x in gr:
                 notes[id(x["t"])] = f"후보 {k}"
             pieces = sorted(tr["pieces"], key=lambda p: -len(p))
@@ -4454,7 +5088,7 @@ def _trench_follow(ctx, frames_texts):
         rows.append({"구분": "트렌치", "항목": "그레이팅 트렌치(추정, 확인 필요)", "규격": ", ".join(f"{_fmt(w)}×{_fmt(l)}" for (w, l) in sorted(c)),
                      "단위": "M", "수량": None,
                      "근거": "글자 트렌치 후보 덩어리에 닿아 있고 짧은 변이 글자 W 와 같은 닫힌 사각형(안쪽에 겹쳐 그린 작은 사각형은 같은 것으로 한 번만): "
-                             + "; ".join(ev) + ". 그레이팅이라는 것은 추정(사용자 말 2026-11-28: 그레이팅 같은 걸 깐 것 같다). 수량은 비움"})
+                             + "; ".join(ev) + ". 그레이팅이라는 것은 추정(사용자 말 2026-11-28: 그레이팅 같은 걸 깐 것 같다). 수량은 비움" + (" / 레이어 이름 트렌치 줄의 길이와 겹칠 수 있음" if in_layer else "")})
     miss = [r for r in recs if r["status"] != "닿음"]
     summ = (f"v31 지시선 끝 선 따라가기: 글자 {len(recs)}개 중 끝이 한 선에 닿은 것 {len(hits)}개 → 같은 곳 묶어 후보 {len(groups)}곳"
             + (" (→ 줄 '" + "', '".join(r['항목'] for r in rows) + "')" if rows else "")
@@ -4484,6 +5118,18 @@ SUMP_NEAR_MM = 1000.0          # 후보: 글자에서 X표 사각형까지
 SUMP_EDGE_MM = 5.0             # 지시선 끝이 사각형 변 위로 보는 거리
 SUMP_MATCH_MM = 300.0          # 다른 도곽 집수정을 기준 도곽 사각형과 맞출 때 중심 거리
 SUMP_SIZE_TOL = 0.03           # 크기 맞춤 허용(3%, 최소 30mm)
+SUMP_JARYO_HEAD = "자료 추정 기준"
+
+
+def _sump_jaryo(ctx):
+    """v44: rules '자료추정'.'집수정' 설정(꺼져 있으면 None). trench_rows 가 ctx.jaryo 에 rules '자료추정' 묶음을 넣는다."""
+    R = getattr(ctx, "jaryo", None)
+    if not isinstance(R, dict) or not R.get("사용"):
+        return None
+    r = R.get("집수정")
+    if not isinstance(r, dict) or not r.get("사용", True):
+        return None
+    return r
 
 
 def _pg_ccw(poly):
@@ -4775,6 +5421,13 @@ def _sump_frame(ctx, f, lays):
                 res.unk.append({"x": cx, "y": cy, "text": text, "why": f"지시선을 찾았으나 끝을 못 읽음({why}) — 후보로 낮추지 않음"})
             continue
         pick = enclosed if (enclosed and not no_leader) else outer
+        JL = _sump_jaryo(ctx)
+        loose = JL is not None and bool(JL.get("글밖_X표_하나")) and no_leader and not enclosed
+        if loose and len(pick) > 1:
+            # v68: 가까운 X표 사각형이 여럿이어도 정사각형이 하나뿐이면 그것(긴 X표는 개구부·주차칸)
+            sq_ = [x for x in pick if abs(x[1][1] - x[1][2]) <= float(JL.get("정사각형_허용비", 0.03) or 0) * max(x[1][1], x[1][2])]
+            if len(sq_) == 1:
+                pick = sq_
         if len(pick) != 1:
             res.unk.append({"x": cx, "y": cy, "text": text,
                             "why": ("글자 1m 안에 X표 사각형 없음" if not pick else f"글자 1m 안에 X표 사각형 {len(pick)}개(어느 것인지 못 정함)")
@@ -4784,10 +5437,35 @@ def _sump_frame(ctx, f, lays):
         if res.lays_ok and SUMP_BLOCK_LAY.search(r[3] or ""):
             res.unk.append({"x": cx, "y": cy, "text": text, "why": f"가까운 X표 사각형 {_fmt(r[1])}×{_fmt(r[2])} 의 레이어 '{r[3]}' 가 기둥·개구부 쪽이라 보류"})
             continue
-        how = ("글자가 X표 사각형 안에 있음" if d == 0.0 else f"지시선 없음, 글자에서 {_fmt(d)}mm 의 X표 사각형 하나") \
+        how = (("글자가 X표 사각형 안에 있음" if _pg_inside(r[0], cx, cy) or _sump_jaryo(ctx) is None else "글자 상자가 X표 사각형에 닿음(글자 중심은 밖)")
+               if d == 0.0 else f"지시선 없음, 글자에서 {_fmt(d)}mm 의 X표 사각형 하나") \
             + (f" (지시선으로 잡힌 선이 그 X표 사각형 자신의 선: '{why}')" if own_line else "") \
             + ("" if no_leader else f" (지시선 판정 '{why}' 는 사각형 선 때문일 수 있음)")
-        found.append(dict(base, poly=r[0], w=r[1], l=r[2], layer=r[3], status="후보", how=how, x=True, tip=None))
+        st, jr = "후보", False
+        JR = _sump_jaryo(ctx)
+        if JR is not None and d == 0.0 and _pg_inside(r[0], cx, cy):
+            # v44 자료 추정 기준(23번): 글자 중심이 X표 (정)사각형 안이면 확정. 1m 안 하나뿐인 것은 후보 그대로.
+            # 글자가 X표 안에 있으면 대각선이 글자를 지나 '지시선'(갈라짐·끝에 사각형 없음)으로 잡힌다. 다만 지시선 끝을 읽었고
+            # 그 끝이 이 사각형에서 멀면(반 변 넘게) 다른 것을 가리키는 진짜 지시선일 수 있어 후보로 둔다
+            sq = abs(r[1] - r[2]) <= float(JR.get("정사각형_허용비", 0.03) or 0) * max(r[1], r[2])
+            far_tip = tip is not None and _pg_dist(r[0], tip[0], tip[1]) * s > 0.5 * max(r[1], r[2])
+            if far_tip:
+                how += f" (지시선 끝이 이 사각형에서 {_fmt(_pg_dist(r[0], tip[0], tip[1]) * s)}mm 떨어져 자료 추정 기준 확정에서 뺌)"
+            elif sq or not JR.get("정사각형만", True):
+                st, jr = "확정", True
+                how += f" → 확정: {SUMP_JARYO_HEAD}(근거: {JR.get('근거') or '글자를 감싼 X표 사각형'})"
+            else:
+                how += f" (정사각형이 아니라 자료 추정 기준 확정에서 뺌: {_fmt(r[1])}×{_fmt(r[2])})"
+        lo = False
+        if st == "후보" and loose and abs(r[1] - r[2]) <= float(JR.get("정사각형_허용비", 0.03) or 0) * max(r[1], r[2]):
+            from .sump68 import loose_block
+            stop = loose_block(f, r[0], bx, s, r[1])
+            if stop:
+                how += f" (글 밖 X표 하나 확정에서 뺌: {stop})"
+            else:
+                st, jr, lo = "확정", True, True
+                how += f" → 확정: {SUMP_JARYO_HEAD}(근거: 지시선 없이 글 1m 안에 X표 정사각형이 하나뿐)"
+        found.append(dict(base, poly=r[0], w=r[1], l=r[2], layer=r[3], status=st, how=how, x=True, tip=None, jaryo=jr, loose=lo))
     # 2) 집수정 이름 레이어 (글자 없어도)
     if res.lays_ok:
         sidx = [i for i, L in enumerate(sl) if SUMP_LAYER.search(L)]
@@ -4820,6 +5498,9 @@ def _sump_frame(ctx, f, lays):
                 hit["hows"].append(it["how"])
             if rank[it["status"]] < rank[hit["status"]]:
                 hit["status"] = it["status"]
+                hit["jaryo"] = bool(it.get("jaryo"))
+            elif it["status"] == "확정" and not it.get("jaryo"):
+                hit["jaryo"] = False            # 지시선·레이어로도 확정된 같은 뚜껑: 자료 추정 기준이 아니다(한 개만)
     res.items = merged
     # 같은 자리에 겹쳐 쓴 같은 글자(복사된 글자 객체)의 못 가림은 한 번만
     seen_u, uq = set(), []
@@ -4988,11 +5669,14 @@ def _sump_survey(ctx):
                     obj = {"texts": [], "mat": [], "spec": None, "poly": obj[0], "w": obj[1], "l": obj[2], "layer": obj[3],
                            "status": it["status"], "how": f"{_ftitle(g)} 의 {it['status']} 집수정과 자리·크기가 맞는 사각형",
                            "hows": [], "x": _x_marked(obj[0], bsf.local(*_pg_center(obj[0]), obj[2]), bsf.s)[0], "tip": None,
-                           "src": [f"{_ftitle(base)} 사각형(글자 없음)"]}
+                           "src": [f"{_ftitle(base)} 사각형(글자 없음)"], "jaryo": bool(it.get("jaryo"))}
                     bsf.items.append(obj)
                 else:
                     if it["status"] == "확정" and obj["status"] != "확정":
                         obj["status"] = "확정"
+                        obj["jaryo"] = bool(it.get("jaryo"))
+                    elif it["status"] == "확정" and not it.get("jaryo"):
+                        obj["jaryo"] = False
                 for kk in ("texts", "mat"):
                     for v in it[kk]:
                         if v not in obj[kk]:
@@ -5037,7 +5721,7 @@ def _sump_rows(ctx, plan_counts):
     rows, spots = [], []
     if not sv["frames"]:
         return rows, spots
-    groups = defaultdict(lambda: {"n": 0, "ev": [], "undet": False, "spec": set(), "mat": None})
+    groups = defaultdict(lambda: {"n": 0, "nj": 0, "nl": 0, "left": 0, "ev": [], "undet": False, "spec": set(), "mat": None})
     floor_ev = []
     n_cand = n_unk = n_unm = 0
     for rec in sv["floors"]:
@@ -5068,6 +5752,11 @@ def _sump_rows(ctx, plan_counts):
             key = (round(it["w"] / 10) * 10, round(it["l"] / 10) * 10, " / ".join(it["mat"]) or None)
             g = groups[key]
             g["n"] += mul
+            if it.get("jaryo"):
+                g["nj"] += mul
+            if it.get("loose") and it.get("jaryo"):          # 지시선·레이어로도 확정된 뚜껑(jaryo=False)은 글 밖 X표 하나로 센 것이 아니다
+                g["nl"] += mul
+                g["left"] = max(g["left"], len(sv["frames"][id(base)].unk) if id(base) in sv["frames"] else 0)
             if it["spec"]:
                 g["spec"].add(it["spec"])
             g["ev"].append(f"{_flabel(fl)} 집수정 {conf.index(it) + 1}: " + ", ".join(dict.fromkeys(it.get("src") or [it["how"]])) + (f" ×{mul}층" if mul > 1 else ""))
@@ -5100,7 +5789,7 @@ def _sump_rows(ctx, plan_counts):
                                "확인 필요", "집수정 층 미상", {"_path": list(it["poly"]) + [it["poly"][0]]}))
     # 진단: 예전 '집수정 글자 수(참고)' (창호 집계 평면도의 '집수정' 글자 × 층수)
     per = []
-    for f, fl, _ in getattr(plan_counts, "plan_frames", []) or []:
+    for f, fl, _ in sides(plan_counts):
         n = sum(1 for t in f.texts if re.search(r"집수정", t.text or ""))
         if n:
             per.append((f.title, len(fl), n))
@@ -5113,13 +5802,36 @@ def _sump_rows(ctx, plan_counts):
     if not groups:
         rows.append({"구분": "집수정", "항목": "집수정 뚜껑 (확정 없음, 확인 필요)", "규격": "", "단위": "EA", "수량": None,
                      "근거": head + ". 층별: " + "; ".join(floor_ev) + unresolved + " / " + diag})
+    dmat = None
+    JR0 = _sump_jaryo(ctx)
+    if JR0 is not None and JR0.get("상세도_재질"):
+        from .sump68 import detail_material
+        dmat = detail_material(getattr(ctx, "all_frames", None) or [], SUMP_MAT)
     for (w, l, mat), g in sorted(groups.items(), key=lambda a: (a[0][0], a[0][1], a[0][2] or "")):
+        mat = mat or (f"{dmat}(집수정 상세도 글)" if dmat else None)
         spec_txt = f"그려진 크기 {_fmt(w)}×{_fmt(l)}" + (f" / 집수정 표기 {', '.join(sorted(g['spec']))}" if g["spec"] else "") \
                    + " / 뚜껑 규격 미확인(집수정 크기 기준) / 재질 " + (mat or SUMP_MAT_DEFAULT)
         q = None if g["undet"] else g["n"]
-        rows.append({"구분": "집수정", "항목": "집수정 뚜껑" + (" (층 합계 미확정, 확인 필요)" if g["undet"] else ""), "규격": spec_txt, "단위": "EA",
+        JR = _sump_jaryo(ctx)
+        jtxt = ""
+        n_in = g["nj"] - g["nl"]
+        if n_in and q and JR is not None:
+            jtxt = (f"{SUMP_JARYO_HEAD}(근거: {JR.get('근거') or '글자를 감싼 X표 사각형'}; 이 줄 {q:g}개 중 {n_in:g}개는 지시선 없이 "
+                    f"'집수정' 글자 중심이 X표 정사각형 안에 있어 확정) / ")
+        if g["nl"] and q:
+            jtxt += (f"{SUMP_JARYO_HEAD}(이 줄 {q:g}개 중 {g['nl']:g}개는 지시선 없이 글 1m 안의 X표 정사각형이 하나뿐이라 셈, "
+                     f"견적 대조 근거는 없음 → 확인) / ")
+        part = bool(g["nl"] and g["left"])
+        if part:
+            jtxt = f"일부만 셌을 수 있음: 기준 도곽에 못 가린 '집수정' 글 {g['left']}곳(금속_확인자리) / " + jtxt
+        head_m = head
+        if dmat and mat and mat.startswith(dmat) and "그레이팅" not in dmat:
+            warn = f"상세도 재질 '{dmat}' 는 사용자 기준(그레이팅 뚜껑, 2026-11-28)과 다름 → 확인"
+            spec_txt += f" / {warn}"
+            head_m = head.replace("집수정 = 그레이팅 뚜껑(사용자 기준 2026-11-28). ", warn + ". ")
+        rows.append({"구분": "집수정", "항목": "집수정 뚜껑" + (" (층 합계 미확정, 확인 필요)" if g["undet"] else " (일부만 셈, 확인 필요)" if part else ""), "규격": spec_txt, "단위": "EA",
                      "수량": q if q else None,
-                     "근거": head + (f". 재질은 도면 글자 원문" if mat else ". 재질 글자 없음 → 사용자 기준 그레이팅") + ": " + "; ".join(g["ev"])
+                     "근거": jtxt + head_m + (f". 재질은 도면 글자 원문" if mat else ". 재질 글자 없음 → 사용자 기준 그레이팅") + ": " + "; ".join(g["ev"])
                              + " / 층별: " + "; ".join(floor_ev) + unresolved + " / " + diag})
     return rows, spots
 
@@ -5150,10 +5862,36 @@ def _sump_overlap_note(ctx, f, segs, s, label):
     return out
 
 
+def _double_rects(rects, s, gap_min=5.0, gap_max=40.0, tol=3.0):
+    """안팎 겹 사각형: 중심이 같고 방향이 같고(정사각형은 90° 돌아가도 같음), 네 변 간격이 일정(긴 변 차 = 짧은 변 차 = 간격×2)하며 간격이 gap_min~gap_max mm.
+    {안쪽 번호: (가장 바깥 긴 변, 가장 바깥 짧은 변) 도면 단위}. 세 겹·안쪽을 두 번 그린 것도 가장 바깥 하나만 남는다."""
+    up = {}
+    for i, (_, a) in enumerate(rects):
+        for j, (_, b) in enumerate(rects):
+            dw, dl = (b[1] - a[1]) * s, (b[0] - a[0]) * s
+            if i == j or not (gap_min * 2 <= dw <= gap_max * 2 and abs(dw - dl) <= tol):
+                continue
+            square = abs(a[0] - a[1]) * s <= tol
+            dot = abs(a[3][0] * b[3][0] + a[3][1] * b[3][1])
+            if math.hypot(a[2][0] - b[2][0], a[2][1] - b[2][1]) * s > tol or not (abs(dot - 1) <= 1e-3 or square and dot <= 1e-3):
+                continue
+            if i not in up or b[1] > rects[up[i]][1][1]:
+                up[i] = j
+    out = {}
+    for i in up:
+        k = i
+        while k in up:                      # 바깥일수록 짧은 변이 커서 고리가 생기지 않음
+            k = up[k]
+        out[i] = (rects[k][1][0], rects[k][1][1])
+    return out
+
+
 def trench_rows(frames, plan_counts, rules):
     """트렌치 줄. [{구분, 항목, 규격, 단위, 수량, 근거}]"""
     plan_frames = getattr(plan_counts, "plan_frames", []) or []
     ctx = _Ctx(frames, plan_frames)
+    ctx.jaryo = (rules or {}).get("자료추정")      # v44 자료 추정 기준(집수정 23번)
+    ctx.all_frames = frames                        # v68: 집수정 상세도 재질
     rows = []
     LAST_SPOTS["트렌치"] = []
     # v32: 집수정 먼저 찾는다(트렌치 선·후보 덩어리와 겹침을 보려고). 실패해도 트렌치는 그대로 낸다
@@ -5284,6 +6022,9 @@ def trench_rows(frames, plan_counts, rules):
     # 3) 전용 레이어의 폐합선: 축과 나란한 사각형 = 긴 변, 한 번 꺾인 ㄴ자 띠 = a + b − w ("ㅣ과 ㅡ이 맞닿은 느낌", 회사 기준 5-2).
     #    그 밖(폭이 변함, 끝이 비스듬함, T자·분기, 두 번 이상 꺾임)은 길이 미산출로 근거에만
     n0 = len(rows)
+    J67 = (rules or {}).get("자료추정")
+    dbl_on = bool(isinstance(J67, dict) and J67.get("사용") and isinstance(J67.get("트렌치_두겹"), dict) and J67["트렌치_두겹"].get("사용"))
+    dbl_ev = []
     try:
         kept, dups, nofloor = ctx.pick("tr_closed")
         if kept or nofloor:
@@ -5295,7 +6036,14 @@ def trench_rows(frames, plan_counts, rules):
                     inf = ctx.info[id(f)]
                     s = inf["s"]
                     c = Counter()
-                    for r, ri in inf["g"]["tr_rect"]:
+                    try:
+                        inner = _double_rects(inf["g"]["tr_rect"], s) if dbl_on else {}   # v67: 안팎 두 겹은 바깥 것만
+                    except Exception:
+                        inner = {}
+                    for i_, (r, ri) in enumerate(inf["g"]["tr_rect"]):
+                        if i_ in inner:
+                            dbl_ev.append(f"{_ftitle(f)} 안쪽 {_fmt(ri[0] * s)}×{_fmt(ri[1] * s)} → 바깥 {_fmt(inner[i_][0] * s)}×{_fmt(inner[i_][1] * s)} 와 한 트렌치")
+                            continue
                         c[(round(ri[1] * s), round(ri[0] * s))] += 1
                     for (w, L), n in sorted(c.items()):
                         byw[w][0] += n * L * len(fl)
@@ -5337,6 +6085,9 @@ def trench_rows(frames, plan_counts, rules):
                              "규격": f"폭 {w}", "단위": "M", "수량": _m(tot),
                              "근거": "전용 레이어의 닫힌 윤곽: 축과 나란한 사각형은 긴 변, 한 번 꺾인 ㄴ자 띠는 바깥 두 변의 합 − 폭: "
                                      + "; ".join(ev) + ("." + part if part else "")})
+            if dbl_ev:
+                rows.append({"구분": "트렌치", "항목": "안팎 두 겹으로 그린 트렌치 사각형 (한 번만 셈, 참고)", "규격": "", "단위": "", "수량": None,
+                             "근거": f"자료 추정 기준(근거: {J67['트렌치_두겹'].get('근거')}) / " + "; ".join(dbl_ev)})
             if bent_ev:
                 rows.append({"구분": "트렌치", "항목": "트렌치 (레이어 꺾인 폐합선, 길이 미산출, 확인 필요)", "규격": "", "단위": "M", "수량": None,
                              "근거": f"꺾인 폐합선 {bent_n}개 둘레 합 {_fmt(bent_len)} (길이 미산출): " + "; ".join(bent_ev)})
@@ -5348,10 +6099,16 @@ def trench_rows(frames, plan_counts, rules):
     try:
         per, civil_tot, kinds = [], 0, Counter()
         byfl = defaultdict(list)
+        del_ev, mix_ev = [], []
         for f in ctx.frames:
-            got, civil, det = _trench_texts(f)
+            dl_, mx_ = [], []
+            got, civil, det = _trench_texts(f, dl_, mx_)
             if got or civil or det:
                 byfl[ctx.info[id(f)]["fl"]].append((f, got, civil, det))
+            if dl_:
+                del_ev.append(f"{_flabel(ctx.info[id(f)]['fl'])} {_ftitle(f)} {len(dl_)}회(" + ", ".join(f"'{x}'" for x in sorted(set(dl_))[:3]) + ")")
+            if mx_:
+                mix_ev.append(f"{_ftitle(f)}: " + ", ".join(f"'{x}'" for x in sorted(set(mx_))[:3]))
         ev = []
         dup_tot = 0
         for fl in sorted(byfl, key=lambda x: floor_sort_key(x[0]) if x else (" ", -999)):
@@ -5371,7 +6128,7 @@ def trench_rows(frames, plan_counts, rules):
                     for g, gg, _, _ in lst[:i]:
                         if not gg:
                             continue
-                        n = _text_dups(ctx, f, g, lambda x: [t for t in x.texts if TR_TXT.search(t.text) and not CIVIL_TXT.search(t.text)])
+                        n = _text_dups(ctx, f, g, lambda x: [t for t in x.texts if TR_TXT.search(t.text) and not CIVIL_TXT.search(t.text) and not _tr_deleted(t.text.strip())])
                         if n:
                             dn = f" (그중 {n}회는 {_ftitle(g)} 와 같은 자리 = 중복 확인)"
                             dup_tot += n
@@ -5381,7 +6138,7 @@ def trench_rows(frames, plan_counts, rules):
             head = ("글자와 지시선만으로는 길이를 내지 않음(지시선 끝 선 찾기는 아직 안 함). 종류·폭은 사람이 정할 단서: "
                     + ", ".join(f"{k}" + (f" W={w}" if w else "") + f" {n}회" for (k, w), n in sorted(kinds.items(), key=lambda a: (a[0][0], a[0][1] or 0)))
                     + (f" (도곽별 합, 같은 자리 중복 확인 {dup_tot}회)" if dup_tot else " (도곽별 합, 중복 확인 전)"))
-            mt = ctx.multi_note(texts=lambda x: [t for t in x.texts if TR_TXT.search(t.text) and not CIVIL_TXT.search(t.text)])
+            mt = ctx.multi_note(texts=lambda x: [t for t in x.texts if TR_TXT.search(t.text) and not CIVIL_TXT.search(t.text) and not _tr_deleted(t.text.strip())])
             cand_txt = ""
             try:
                 ft = [(f, [(t, k, w) for k, w, _, t in got]) for fl in byfl for f, got, _, _ in byfl[fl] if got]
@@ -5393,20 +6150,31 @@ def trench_rows(frames, plan_counts, rules):
             # v31: 지시선 끝이 한 선에 닿으면 같은 레이어로 따라간 덩어리를 후보 줄로 (수량 없음)
             f_rows, f_txt = [], ""
             try:
-                f_rows, f_sp, _notes, f_txt = _trench_follow(ctx, ft)
+                try:
+                    from . import tren67 as T67
+                    r67_ = T67.rule(rules)
+                except Exception:
+                    r67_ = None
+                f_rows, f_sp, _notes, f_txt = _trench_follow(ctx, ft, dict(r67_, _jog_mm=JOG_LIM) if r67_ is not None else None)
                 LAST_SPOTS["트렌치"] += f_sp
             except Exception as ex:
                 import traceback
                 f_txt = f"v31 지시선 끝 선 따라가기 실패: {ex} {traceback.format_exc().splitlines()[-3:]}"
             rows.append({"구분": "트렌치", "항목": "트렌치 글자 (길이 미산출, 확인 필요)", "규격": "글자", "단위": "M", "수량": None,
                          "근거": head.replace("(지시선 끝 선 찾기는 아직 안 함)", "(지시선 끝의 나란한 두 선은 후보로만 아래에 적음)") + ": " + "; ".join(ev)
-                         + (" / " + mt if mt else "") + (" / " + cand_txt if cand_txt else "") + (" / " + f_txt if f_txt else "")})
+                         + (" / " + mt if mt else "") + (" / " + cand_txt if cand_txt else "") + (" / " + f_txt if f_txt else "")
+                         + (" / 트렌치 삭제 개정 주기(설치 단서에서 뺌, 선·다른 주기는 그대로): " + "; ".join(del_ev) if del_ev else "")
+                         + (" / '삭제' 가 섞인 트렌치 글(빼지 않고 원문 표시, 확인 필요): " + "; ".join(mix_ev) if mix_ev else "")})
             rows += f_rows
     except Exception as ex:
         rows.append({"구분": "트렌치", "항목": "트렌치 글자 (읽기 실패, 확인 필요)", "규격": "", "단위": "", "수량": None, "근거": str(ex)})
     if not rows:
         rows.append({"구분": "트렌치", "항목": "트렌치 (평면도에서 표시 못 찾음, 확인 필요)", "규격": "", "단위": "M", "수량": None,
-                     "근거": f"평면 종류 도곽 {len(ctx.frames)}장에서 트렌치 레이어·무소음트렌치 블록·트렌치 글자를 못 찾음 (도면에 없다는 뜻은 아님)"})
+                     "근거": f"평면 종류 도곽 {len({id(getattr(_f, 'mf_parent', None) or _f) for _f in ctx.frames})}장에서 트렌치 레이어·무소음트렌치 블록·트렌치 글자를 못 찾음 (도면에 없다는 뜻은 아님)"})
+    if getattr(ctx, "mf_notes", None):
+        # v46 (2): 한 도곽에 여러 층 평면 그림이 든 장을 나눴거나 기준 도곽 후보에서 뺀 것 (수량 없음, 근거만)
+        rows.append({"구분": "트렌치", "항목": "여러 층 평면이 든 도곽 (트렌치·집수정 기준 도곽 처리, 확인 필요)", "규격": "", "단위": "", "수량": None,
+                     "근거": "; ".join(ctx.mf_notes)})
     # v32: 집수정 뚜껑 줄
     if sump_err:
         rows.append({"구분": "집수정", "항목": "집수정 뚜껑 (읽기 실패, 확인 필요)", "규격": "", "단위": "EA", "수량": None, "근거": sump_err})

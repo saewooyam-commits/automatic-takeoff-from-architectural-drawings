@@ -114,9 +114,11 @@ def find_pages(doc, path):
     return fr, be
 
 
-def window_metal(items, final_qty=None):
+def window_metal(items, final_qty=None, rules=None):
     """창호 일람표에서 바로 나오는 금속 항목."""
     from ..derived import leaves
+    fig = bool(((rules or {}).get("철물") or {}).get("문짝_그림우선"))
+    drawn, assumed = [], []
     rows = []
     grills = defaultdict(float)
     nleaf = 0
@@ -127,12 +129,23 @@ def window_metal(items, final_qty=None):
         if it.type == "AG" and it.width and it.height and "그릴" in (it.name + it.frame + it.glass):
             grills[f"{it.width}*{it.height}"] += q
         if it.type in ("FSD", "SD"):
-            nleaf += leaves(it) * q
+            n = leaves(it, figure=fig)
+            nleaf += n * q
+            if fig:
+                from ..doorleaf import picture_leaves
+                (drawn if picture_leaves(it) else assumed).append(str(it.code))
     for size, q in sorted(grills.items()):
         rows.append({"항목": "외부그릴창 아연도강판", "규격": size, "단위": "EA", "수량": q, "근거": "AG 부호 크기·수량"})
     if nleaf:
-        rows.append({"항목": "도어클로저 보강철물", "규격": "", "단위": "EA", "수량": nleaf, "근거": "여닫이문(FSD·SD) 문짝 수"})
-        rows.append({"항목": "도어접지용 보강철물", "규격": "", "단위": "EA", "수량": nleaf, "근거": "여닫이문(FSD·SD) 문짝 수"})
+        why = "여닫이문(FSD·SD) 문짝 수"
+        if drawn:
+            why += f" — 일람표 그림의 열림 표시로 문짝을 센 부호 {len(set(drawn))}개"
+            if assumed:
+                c = sorted(set(assumed))
+                why += (f" / 그림으로 못 정해 폭·철물 글로 가정한 부호(확인): {', '.join(c[:12])}"
+                        + (f" … 모두 {len(c)}개" if len(c) > 12 else ""))
+        rows.append({"항목": "도어클로저 보강철물", "규격": "", "단위": "EA", "수량": nleaf, "근거": why})
+        rows.append({"항목": "도어접지용 보강철물", "규격": "", "단위": "EA", "수량": nleaf, "근거": why})
     return rows
 
 

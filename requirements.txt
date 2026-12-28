@@ -3,3 +3,4 @@ ezdxf
 openpyxl
 xlrd
 pillow
+numpy

@@ -11,6 +11,7 @@
   rules['계단난간']: 측수(1 편측/2 양측), 꺾임길이_m(계단참 치수를 못 읽었을 때 계단참 1개소당 길이)
 """
 import math
+import os
 from collections import Counter
 import re
 import statistics
@@ -104,9 +105,10 @@ def _floor_lines(frame, x0, x1, min_len=4000):
     return sorted(ys)
 
 
-def _landing_depths(frame, x0, x1, ymin, ymax):
+def _landing_depths(frame, x0, x1, ymin, ymax, bands=()):
     """계단 옆의 가로 치수 사슬에서 계단참 깊이를 읽는다.
     판(디딤판 전체 길이)에 해당하는 치수 = 계단 x 범위와 절반 이상 겹치는 것, 그 양옆에 맞닿은 치수 = 왼쪽/오른쪽 계단참 깊이.
+    bands: 디딤판 띠의 [(x0, x1)]. 계단 위·아래로 벗어난 치수는 어느 띠의 길이와 맞을 때만 판의 치수로 본다(기초 치수를 계단참으로 읽지 않게, v70).
     반환: [(ty, 왼쪽깊이 or None, 오른쪽깊이 or None)] (치수 사슬이 있는 높이마다)"""
     hd = [d for d in frame.dims if d.get("o") == "h" and d.get("span") and d.get("val")
           and x0 - 4000 <= d["tx"] <= x1 + 4000 and ymin - 4000 <= d["ty"] <= ymax + 4000]
@@ -115,6 +117,8 @@ def _landing_depths(frame, x0, x1, ymin, ymax):
         a, b = d["span"]
         ov = min(b, x1) - max(a, x0)
         if ov < 0.5 * (b - a) or (b - a) < 1000:
+            continue
+        if bands and not ymin <= d["ty"] <= ymax and not any(abs(a - p) <= 400 and abs(b - q) <= 400 for p, q in bands):
             continue
         same = [e for e in hd if abs(e["ty"] - d["ty"]) <= 300 and e is not d]      # 가운데 치수 글자가 조금 비켜 적히기도 함
         left = [e for e in same if abs(e["span"][1] - a) <= 40]
@@ -163,7 +167,7 @@ def analyze_stairs(frame):
         slope = slope_one * flights
         boxes = [(min(c["x"][0] for c in b["chains"]), b["y"][0], max(c["x"][1] for c in b["chains"]), b["y"][1]) for b in bs]
         # 계단참: 판마다 끝나는 쪽(오른쪽으로 오르면 오른쪽) 계단참 깊이를 가장 가까운 치수 사슬에서 읽는다
-        chains_d = _landing_depths(frame, col["x"][0], col["x"][1], ymin, ymax)
+        chains_d = _landing_depths(frame, col["x"][0], col["x"][1], ymin, ymax, [(q[0], q[2]) for q in boxes])
         landings, measured = [], 0
         for b in bs:
             d = 1 if sum(c.get("dir", 1) for c in b["chains"]) >= 0 else -1
@@ -714,6 +718,54 @@ def rail_verdict(res, g, name, length, layer_note=""):
     return {"판정": v, "그려진 판": len(ok), "경고": warn, "글": f"난간 선 판별 [{v}]: {body}{tail} (길이·채택은 그대로)"}
 
 
+# v67: 도곽 밖에 그려진 계단 단면도는 읽지 못한다. 장 전체의 '계단 … 단면도' 제목을 모아 두고, 읽은 도곽에 없는 제목을 알린다(글만).
+STAIR_SECT_TITLE = re.compile(r"[^\n]{0,12}?계단(?:실)?\s{0,2}(?:#\s{0,2}\d{1,2}(?:\s{0,2},\s{0,2}#?\d{1,2})?\s{0,2})?(?:확대\s{0,2})?(?:평\s{0,2}[,·]\s{0,2})?"
+                              r"(?:단면\s{0,2}(?:상세\s{0,2})?도|상세\s{0,2}단면도)(?:\s{0,2}[-–_#]?\s{0,2}\(?\s{0,2}\d{1,2}\s{0,2}\)?)?")
+
+
+def _title_norm(s):
+    return re.sub(r"[\s\-–_()#·,.]", "", s)
+
+
+def stair_section_titles(sheet):
+    """장(모형 공간 전체)의 계단 단면도 제목 글 [(맞춤 글, 원문, x, y)]. 참조 글·목록·평면도 이름은 뺀다."""
+    out = []
+    for t in sheet.texts:
+        s = t.text.strip()
+        if len(s) <= 40 and "계단" in s and not re.search(r"평면|참조|목록|및", s) and STAIR_SECT_TITLE.fullmatch(s):
+            out.append((_title_norm(s), s, t.cx, t.cy))
+    return out
+
+
+def unread_stair_titles(frames, rows):
+    """계단을 읽은 도곽 어디에도 없는 계단 단면도 제목 → [(원문, 파일)]."""
+    lists = {}
+    for f in frames:
+        ts = getattr(f, "file_stair_titles", None)
+        if "목록" in getattr(f, "file", ""):      # 도면목록표의 도면 이름은 그려진 단면이 아니다
+            continue
+        if ts:
+            lists.setdefault(getattr(f, "file", ""), ts)
+    if not lists:
+        return []
+    inside = lambda f, x, y: f.bounds[0] <= x <= f.bounds[2] and f.bounds[1] <= y <= f.bounds[3]
+    got = {id(r["frame"]): r["frame"] for r in rows if r.get("frame") is not None and r.get("수량") is not None}
+    for f in frames:      # 읽었지만 채택하지 않은 단면(같은 계단의 다른 장, 부분 상세)도 읽은 것으로 본다
+        if id(f) not in got and any(inside(f, x, y) for _, _, x, y in lists.get(getattr(f, "file", ""), ())) and analyze_stairs(f):
+            got[id(f)] = f
+    seen = {_title_norm(r.get("규격") or "") for r in rows if r.get("수량") is not None}
+    for f in got.values():
+        seen.update(n for n, _, x, y in lists.get(getattr(f, "file", ""), ()) if inside(f, x, y))
+    out, done = [], set()
+    for file, ts in sorted(lists.items()):
+        for n, raw, x, y in ts:
+            if n in seen or n in done or any(getattr(f, "file", "") == file and inside(f, x, y) for f in got.values()):
+                continue
+            done.add(n)
+            out.append((raw, os.path.splitext(file)[0]))
+    return out
+
+
 def stair_handrail_dxf(frames, rules=None, n_floors=None):
     """도곽 목록 → 계단 핸드레일 행 [{항목, 규격, 단위, 수량, 근거, 도곽}]. 경고는 LAST_WARNINGS 에."""
     LAST_WARNINGS.clear()
@@ -954,6 +1006,21 @@ def stair_handrail_dxf(frames, rules=None, n_floors=None):
         g = r.get("기하")
         if g and r["수량"] is not None and not (1.3 <= r["수량"] / sides / g["H"] <= 4.5):
             LAST_WARNINGS.append(f"계단 핸드레일: '{r['규격']}' 길이 {r['수량']}m 가 계단 높이 {g['H']:.1f}m 에 비해 이상함(높이의 {r['수량'] / sides / g['H']:.1f}배) → 확인")
+    try:
+        unread = unread_stair_titles(frames, rows)
+    except Exception as ex:
+        unread = []
+        LAST_WARNINGS.append(f"계단 핸드레일: 못 읽은 계단 단면도 검사 실패({type(ex).__name__}) → 계단 단면도를 모두 읽었는지 확인")
+    part = ""
+    if unread:
+        part = (("계단 일부만 읽음" if any(r["수량"] is not None for r in rows) else "계단을 읽지 못함") + f" — 못 읽은 계단 단면도 {len(unread)}개: "
+                + ", ".join(f"'{t}'({fn})" for t, fn in unread[:6]) + (" …" if len(unread) > 6 else ""))
+        LAST_WARNINGS.append(f"계단 핸드레일: {part} → 그 계단은 길이·합계에 없음, 단면도 확인")
+        for r in rows:
+            if r["수량"] is not None:
+                r["근거"] += " / " + part
+        if not rows:
+            rows.append({"항목": "계단 핸드레일", "규격": "", "단위": "M", "수량": None, "근거": part, "도곽": None})
     if not rows and cand:
         rows.append({"항목": "계단 핸드레일", "규격": "", "단위": "M", "수량": None,
                      "근거": "단면도 " + ", ".join(f.title for f in cand[:4]) + " 에서 계단 윤곽(디딤판·챌판 지그재그)을 찾지 못함", "도곽": None})
@@ -1019,6 +1086,8 @@ def keyword_inventory(plan_frames, rules=None):
         per = []            # (도곽 제목, 층수, 글자 수, 원시 글자 수)
         n_ex = 0
         for f, fl, _ in plan_frames:
+            if mode == "최대":
+                f = getattr(f, "split_of", f)      # v68 n14: 한 장 최다는 갈린 장도 장 전체(앞과 같게)
             hit = [t for t in f.texts if rx.search(t.text) and not (excl and excl.search(t.text))]
             if excl is not None:
                 n_ex += sum(1 for t in f.texts if rx.search(t.text) and excl.search(t.text))

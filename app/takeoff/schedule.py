@@ -39,6 +39,7 @@ class ScheduleItem:
     notes: list = field(default_factory=list)
     width_candidates: list = field(default_factory=list)
     height_candidates: list = field(default_factory=list)
+    region = None             # 그림 칸(없는 줄: 평면도에만 있는 부호, 문 번호 목록). 필드가 아니라 기본값만 둔다
 
     @property
     def area_m2(self):

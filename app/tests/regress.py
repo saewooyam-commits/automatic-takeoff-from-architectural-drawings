@@ -7,6 +7,7 @@
 지표: 창호 수량 일치 n/N, 크기 일치 n/N, 파생물량·금속물량 각 항목의 (견적/프로그램) 비율.
       재료분리대 줄의 길이(M) 자체 '재료분리대·<항목>' (v30), 트렌치 줄의 길이(M) 자체 '트렌치·<항목>' (v31),
       집수정 뚜껑 EA '집수정·<항목 규격>'과 집수정 확인 자리 수 '집수정·미확정 자리' (v32),
+      v44 자료 추정 기준 사다리·배연창 수량 줄 '사다리·<항목 규격>', '배연창·<항목 부호>'(후보 줄은 '미정'),
       철물 2차 하드웨어 SET 확정 수량 '철물·<품목 규격>'과 수량을 비운 줄 수 '철물·수량 비운 줄',
       방충망 1단계 '방충망·근거 수'와 '방충망·부호 표기 있음/없음/판독 불가'(v34),
       금속 ④⑤ 근거(2026-11-30) '금속근거·<항목> 근거 수'와 '금속근거·표기 미발견 항목'. 모두 바뀌면 '변경'으로만 표시.
@@ -17,6 +18,9 @@
       "_채점": ["철물"] 이면 부호별 '철물' 칸 {원문 낱말: [개수, 단위]} 을 채점한다(2026-11-30, L현장):
       '도면정답·철물' n/N, '도면정답·철물 가짜 품목', '도면정답·철물 합계'(품목별 개수 × 프로그램 채택 수량 = 파생물량 줄).
       "_창호채점": false 인 정답지(철물만 확인)는 부호·크기·수량 지표를 내지 않는다.
+      v45: "_채점"에 "방충망" 이면 정답지 '방충망' 칸으로 '도면정답·방충망 부호' n/N, '도면정답·방충망 잘못 확정한 줄'(작을수록 좋음),
+      공통 주기 현장은 '도면정답·방충망 공통주기 확정0·후보있음' 을 낸다. 견적서 없이 돌린 현장도 '_창호채점': false 정답지면 채점한다.
+      '방충망·확정㎡', '방충망·후보㎡', '방충망·확정 부호 수'(방충망_부호별 시트) 는 바뀌면 '변경'으로만.
       견적서는 다른 개정본일 수 있으므로 '견적 일치'보다 '도면정답' 지표가 정확도의 기준이다.
 """
 import argparse
@@ -63,6 +67,10 @@ def metrics_for(case):
             import shutil
             os.makedirs(KEEP_DIR, exist_ok=True)
             shutil.copy(out, os.path.join(KEEP_DIR, _re.sub(r"[\/:*?\"<>|\[\]]", "_", case["name"]) + ".xlsx"))
+            # v43: 실행이 같은 폴더에 만든 견적서 초안도 같이 남긴다(지표에는 쓰지 않는다)
+            draft = os.path.join(temp_dir, "r_견적서_초안.xlsx")
+            if os.path.isfile(draft):
+                shutil.copy(draft, os.path.join(KEEP_DIR, _re.sub(r"[\/:*?\"<>|\[\]]", "_", case["name"]) + "_견적서_초안.xlsx"))
         with open(out, "rb") as stream, closing(openpyxl.load_workbook(stream, data_only=True)) as wb:
             return workbook_metrics(wb, case)
 
@@ -80,6 +88,9 @@ def divider_metrics(wb):
             # v32: 집수정 뚜껑 EA (규격별). 수량을 못 낸 줄은 '미정'으로 남겨 바뀌면 보이게 한다
             if r and r[0] == "집수정" and r[1]:
                 m[f"집수정·{r[1]} {r[2] or ''}".strip()] = (round(float(r[4]), 3) if r[4] is not None else "미정")
+            # v44 자료 추정 기준: 사다리·배연창 수량 줄(항목·규격별). 수량을 비운 후보 줄은 '미정'
+            if r and r[0] in ("사다리", "배연창", "강화도어", "철물 자료추정") and r[1]:
+                m[f"{r[0]}·{r[1]} {r[2] or ''}".strip()] = (round(float(r[4]), 3) if r[4] is not None else "미정")
             # 철물 2차: 하드웨어 SET 확정 수량(품목·규격별)과 수량을 비운 줄 수(확인 필요·후보·못 읽음)
             if r and r[0] == "철물" and r[1]:
                 if r[4] is not None:
@@ -101,6 +112,13 @@ def divider_metrics(wb):
         m["방충망·부호 표기 있음"] = sum(1 for s in st if s.startswith("칸에 표기 있음"))
         m["방충망·부호 표기 없음"] = sum(1 for s in st if s == "판독한 칸에 방충망 글 없음")
         m["방충망·부호 판독 불가"] = sum(1 for s in st if s == "칸 판독 불가")
+        # v45 방충망 ㎡(자료 추정 기준): 확정 ㎡ 합·후보 ㎡ 합·확정 부호 수. 칸이 없으면(규칙 꺼짐) 지표를 내지 않는다
+        sc = _screen_cols(wb["방충망_부호별"])
+        if sc:
+            conf = [v for v in sc.values() if v["확정"] is not None]
+            m["방충망·확정㎡"] = round(sum(v["확정"] for v in conf), 3)
+            m["방충망·후보㎡"] = round(sum(v["후보"] for v in sc.values() if v["후보"] is not None), 3)
+            m["방충망·확정 부호 수"] = len(conf)
     # 2026-11-30 금속 ④⑤ 근거: 금속_근거 시트의 항목별 근거 줄 수(미발견 줄 뺌)와 미발견 항목. 바뀌면 '변경'으로만
     if "금속_근거" in wb.sheetnames:
         cnt, nf = {}, []
@@ -119,9 +137,79 @@ def divider_metrics(wb):
     return m
 
 
+def _num(v):
+    if v is None or v == "":
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _screen_cols(ws):
+    """v45: 방충망_부호별 시트의 부호별 {판정, 확정, 후보}. '판정'·'확정 ㎡' 칸이 없으면(규칙 꺼짐) 빈 dict.
+    같은 부호가 두 줄이면 첫 줄만 쓴다. 빈 칸은 None(0 과 구별)."""
+    h = [c.value for c in ws[1]]
+    if not all(x in h for x in ("부호", "판정", "확정 ㎡", "후보 ㎡")):
+        return {}
+    a, j, cf, cd = h.index("부호"), h.index("판정"), h.index("확정 ㎡"), h.index("후보 ㎡")
+    out = {}
+    for r in ws.iter_rows(min_row=2, values_only=True):
+        if not (r and isinstance(r[0], int) and r[a]):
+            continue
+        c = _norm_code(r[a])
+        if c not in out:
+            out[c] = {"판정": str(r[j] or ""), "확정": _num(r[cf]), "후보": _num(r[cd])}
+    return out
+
+
+def _screen_truth_metrics(wb, truth, alias):
+    """v45: 정답지 '방충망' 칸과 방충망_부호별 시트 비교.
+    - '부호': {부호: {"상태": "확정"|"빈칸"|"후보", "㎡": 값}} → '도면정답·방충망 부호' n/N
+      (확정 = 프로그램 확정 ㎡ 가 같음 ±0.005, 빈칸 = 확정·후보 ㎡ 모두 빈칸, 후보 = 확정 ㎡ 빈칸).
+    - '도면정답·방충망 잘못 확정한 줄': 프로그램이 확정 ㎡ 를 낸 부호 중 정답지가 확정이 아니거나 ㎡ 가 다른 수
+      ('공통주기' 정답지면 확정 ㎡ 를 낸 부호 전부). 정답지에 없는 부호는 세지 않는다.
+    - '공통주기': {"확정": 0, "후보": "있음"} → '도면정답·방충망 공통주기 확정0·후보있음' 1/1 또는 0/1."""
+    S = truth.get("방충망") or {}
+    prog = {}
+    if "방충망_부호별" in wb.sheetnames:
+        for c, v in _screen_cols(wb["방충망_부호별"]).items():
+            prog[alias.get(c, c)] = v
+    out = {}
+    want = {_norm_code(k): v for k, v in (S.get("부호") or {}).items()}
+    if want:
+        ok = wrong = 0
+        for c, t in want.items():
+            p = prog.get(c)
+            st = t.get("상태")
+            if p is None:
+                continue
+            if st == "확정":
+                good = p["확정"] is not None and abs(p["확정"] - float(t["㎡"])) <= 0.005
+            elif st == "빈칸":
+                good = p["확정"] is None and p["후보"] is None
+            else:
+                good = p["확정"] is None
+            ok += good
+            if p["확정"] is not None and not (st == "확정" and good):
+                wrong += 1
+        out["도면정답·방충망 부호"] = f"{ok}/{len(want)}"
+        out["도면정답·방충망 잘못 확정한 줄"] = wrong
+    cm = S.get("공통주기")
+    if cm:
+        conf = [c for c, v in prog.items() if v["확정"] is not None]
+        cand = sum(v["후보"] for v in prog.values() if v["후보"] is not None)
+        good = (not conf) and cand > 0
+        out["도면정답·방충망 공통주기 확정0·후보있음"] = f"{int(good)}/1"
+        out["도면정답·방충망 잘못 확정한 줄"] = len(conf)
+    return out
+
+
 def workbook_metrics(wb, case):
     m = divider_metrics(wb)
     if "견적비교" not in wb.sheetnames:
+        # v45: 견적서 없이 돌린 현장도 '_창호채점': false 정답지의 추가 채점(방충망 등)은 한다(R현장)
+        m.update(truth_metrics(wb, case, extra_only=True))
         # 견적서 없이 돌린 현장: 도면에서 읽은 것만 지표로 남긴다 (부호 수, 크기를 읽은 부호 수, 수량 합)
         w2 = wb["창호물량"]
         hd = [c.value for c in w2[1]]
@@ -167,12 +255,13 @@ def workbook_metrics(wb, case):
 
 
 def _norm_code(c):
-    """정답지와 프로그램 부호 표기 차이 흡수: 공백 제거, 대문자."""
-    return (c or "").replace(" ", "").upper()
+    """정답지와 프로그램 부호 표기 차이 흡수: 공백 제거, 대문자, 번호 앞의 0 (도면 'SSD-2-01' = 프로그램 'SSD-2-1')."""
+    return re.sub(r"(?<=-)0+(?=\d)", "", (c or "").replace(" ", "").upper())
 
 
-def truth_metrics(wb, case):
-    """도면 정답지와 비교. 정답지 파일: tests/truth/<이름 앞부분>.json"""
+def truth_metrics(wb, case, extra_only=False):
+    """도면 정답지와 비교. 정답지 파일: tests/truth/<이름 앞부분>.json
+    extra_only(v45): 견적서 없이 돌린 현장. '_창호채점': false 인 정답지만 채점한다(창호 지표는 내지 않음)."""
     import glob
     import re
     tag = re.sub(r"^\[.*?\]", "", case["name"])
@@ -181,35 +270,48 @@ def truth_metrics(wb, case):
     if not files or "창호물량" not in wb.sheetnames:
         return {}
     truth = json.load(open(files[0], encoding="utf-8"))
+    if extra_only and truth.get("_창호채점") is not False and not truth.get("_견적없이채점"):      # v67: 견적서 없는 새 현장(T현장 등)은 정답지 전체를 채점
+        return {}
     alias = {_norm_code(v): _norm_code(k) for k, v in truth.get("별칭", {}).items()}
     ws = wb["창호물량"]
     hdr = [c.value for c in ws[1]]
     ci, wi, hi, qi = hdr.index("부호"), hdr.index("W(mm)"), hdr.index("H(mm)"), hdr.index("수량(계)")
-    prog = {}
+    pi, ai = (hdr.index(k) if k in hdr else None for k in ("조각 규격", "면적(㎡/개)"))
+    prog, piece_area = {}, {}
     for r in ws.iter_rows(min_row=2, values_only=True):
         if r[ci] and r[ci] != "합계":
             c = _norm_code(r[ci])
             prog[alias.get(c, c)] = (r[wi], r[hi], r[qi])
+            if None not in (pi, ai) and r[pi] and isinstance(r[ai], (int, float)):
+                piece_area[alias.get(c, c)] = r[ai]
     T = {_norm_code(k): v for k, v in truth["창호"].items()}
     extra = set(truth.get("_채점") or [])
+
+    def _only_metrics():
+        # 2026-12-01: 창호를 다 확인하지 않은 정답지라도 '_창호채점_부호' 에 적은 부호만은 크기·수량을 채점한다(L현장 AW-23).
+        # 일반 크기 채점(±60, 폭·높이 교환 허용)과 달리 정확한 값(±0)과 방향(W 는 W, H 는 H)을 본다. 결과에 부호가 없으면 틀림.
+        # v46: 전체 채점 정답지에도 쓴다(AD현장: ±60 채점에 가려지는 AW-17 20mm 같은 오류를 따로 본다).
+        only = [_norm_code(c) for c in (truth.get("_창호채점_부호") or [])]
+        if not only:
+            return {}
+
+        def _eq0(a, b):
+            try:
+                return a is not None and a != "" and float(a) == float(b)
+            except (TypeError, ValueError):
+                return False
+        sz = [c for c in only if c in T and T[c].get("W") and T[c].get("H")]
+        qn = [c for c in only if c in T and T[c].get("수량") is not None]
+        return {"도면정답·지정부호 크기(정확·방향)": f"{sum(1 for c in sz if c in prog and _eq0(prog[c][0], T[c]['W']) and _eq0(prog[c][1], T[c]['H']))}/{len(sz)}",
+                "도면정답·지정부호 수량": f"{sum(1 for c in qn if c in prog and _eq0(prog[c][2], T[c]['수량']))}/{len(qn)}"}
     if truth.get("_창호채점") is False:
         # 2026-11-30: 철물만 손으로 확인한 정답지(L현장). 부호·크기·수량은 확인하지 않았으므로 채점하지 않는다.
         out = {}
         if "철물" in extra:
             out.update(_hw_truth_metrics(wb, T, alias))
-        # 2026-12-01: 창호를 다 확인하지 않은 정답지라도 '_창호채점_부호' 에 적은 부호만은 크기·수량을 채점한다(L현장 AW-23).
-        # 일반 크기 채점(±60, 폭·높이 교환 허용)과 달리 정확한 값(±0)과 방향(W 는 W, H 는 H)을 본다. 결과에 부호가 없으면 틀림.
-        only = [_norm_code(c) for c in (truth.get("_창호채점_부호") or [])]
-        if only:
-            def _eq0(a, b):
-                try:
-                    return a is not None and a != "" and float(a) == float(b)
-                except (TypeError, ValueError):
-                    return False
-            sz = [c for c in only if c in T and T[c].get("W") and T[c].get("H")]
-            qn = [c for c in only if c in T and T[c].get("수량") is not None]
-            out["도면정답·지정부호 크기(정확·방향)"] = f"{sum(1 for c in sz if c in prog and _eq0(prog[c][0], T[c]['W']) and _eq0(prog[c][1], T[c]['H']))}/{len(sz)}"
-            out["도면정답·지정부호 수량"] = f"{sum(1 for c in qn if c in prog and _eq0(prog[c][2], T[c]['수량']))}/{len(qn)}"
+        if "방충망" in extra:
+            out.update(_screen_truth_metrics(wb, truth, alias))
+        out.update(_only_metrics())
         return out
     found = [c for c in T if c in prog]
     def _sz(c):
@@ -217,6 +319,9 @@ def truth_metrics(wb, case):
         W, H = T[c]["W"], T[c]["H"]
         if not (w and h and W and H):
             return False
+        # v68: 창틀 없는 구간을 뺀 창은 W·H 칸이 전체 폭·높이이고 면적은 조각 합이다. 정답지가 창틀만의 폭×높이면 면적과 한 변이 같을 때 맞음
+        if c in piece_area and abs(piece_area[c] - W * H / 1e6) <= 0.01 and (abs(w - W) <= 60 or abs(h - H) <= 60):
+            return True
         return (abs(w - W) <= 60 and abs(h - H) <= 60) or (abs(w - H) <= 60 and abs(h - W) <= 60)   # 눕혀 그린 창은 W/H 가 바뀜
     size_ok = sum(1 for c in found if T[c]["W"] and T[c]["H"] and _sz(c))
     sized = sum(1 for c in found if T[c]["W"] and T[c]["H"])
@@ -231,10 +336,13 @@ def truth_metrics(wb, case):
            "도면정답·수량 일치": f"{qty_ok}/{counted}"}
     if not truth.get("_부분"):                 # 일람표 일부 장만 눈으로 읽은 정답지는 '정답지에 없는 부호'를 가짜로 세지 않는다
         out["도면정답·가짜 부호"] = len(fake)
+    out.update(_only_metrics())
     # v28: 정답지에 '_채점' 으로 적은 칸만 직접 채점한다 (다른 현장 정답지의 같은 이름 칸은 예전처럼 채점하지 않는다).
     # 값이 null 인 칸(모름·보류)은 빼고, 0 은 채점한다. 프로그램 결과에 그 부호가 없으면 틀림으로 센다.
     if "철물" in extra:
         out.update(_hw_truth_metrics(wb, T, alias))
+    if "방충망" in extra:
+        out.update(_screen_truth_metrics(wb, truth, alias))
     if "일람표수량" in extra:
         sq = {}
         sname = "교차검증(일람표-평면도)"
@@ -256,6 +364,26 @@ def truth_metrics(wb, case):
                 return False
         ok = sum(1 for c in want if _eq(sq.get(c), T[c]["일람표수량"]))
         out["도면정답·일람표수량"] = f"{ok}/{len(want)}"
+    if "층별수량" in extra:
+        # v46 (7): 정답지 '층별' 칸({층: 개수}, 도면 한 장에서 사람이 센 값)과 창호물량 시트의 그 층 열을 비교한다.
+        # 층 열이 없거나 부호가 결과에 없으면 틀림. (부호, 층) 쌍 단위로 센다.
+        fcol = {h: i for i, h in enumerate(hdr) if h}
+        pairs, ok = 0, 0
+        rows_ = {}
+        for r in ws.iter_rows(min_row=2, values_only=True):
+            if r[ci] and r[ci] != "합계":
+                c = _norm_code(r[ci])
+                rows_[alias.get(c, c)] = r
+        for c in T:
+            for fl, n in (T[c].get("층별") or {}).items():
+                pairs += 1
+                r = rows_.get(c)
+                v = r[fcol[fl]] if (r is not None and fl in fcol) else None
+                try:
+                    ok += int(v is not None and v != "" and float(v) == float(n))
+                except (TypeError, ValueError):
+                    pass
+        out["도면정답·층별수량"] = f"{ok}/{pairs}"
     if "플로어힌지" in extra:
         fh = {}
         if "파생물량_부호별" in wb.sheetnames:
@@ -276,6 +404,21 @@ def truth_metrics(wb, case):
     if m.get("계단수") is not None and "금속물량" in wb.sheetnames:
         n = sum(1 for r in wb["금속물량"].iter_rows(min_row=2, values_only=True) if r[1] == "계단 핸드레일" and r[4] not in (None, ""))
         out["도면정답·계단 수"] = f"{min(n, m['계단수'])}/{m['계단수']}" + (f" (읽은 계단 {n}개)" if n != m["계단수"] else "")
+    # v46: 도면에서 트렌치가 없다고 확인한 층(AD현장 지하2층). 금속물량 '트렌치' 줄 중 값이 있는 줄의 근거에
+    # 그 층 이름으로 시작하는 도곽별 항목('지하2층 <도곽 제목>(도곽 N) …')이 있으면 그 층에 길이를 낸 것으로 보고 틀림.
+    if m.get("트렌치 없는 층") and "금속물량" in wb.sheetnames:
+        FN = {"RF": "옥상"}
+        bad = set()
+        for r in wb["금속물량"].iter_rows(min_row=2, values_only=True):
+            if not (r and r[0] == "트렌치" and r[4] not in (None, "")):
+                continue
+            g = str(r[8] or "")
+            for fl in m["트렌치 없는 층"]:
+                nm = FN.get(fl) or (f"지하{fl[1:]}층" if fl.startswith("B") else f"지상{fl[:-1]}층")
+                if re.search(r"(?:^|[:;/]\s*)" + re.escape(nm) + r" [^:;/]*\(도곽 \d+\)", g):
+                    bad.add(fl)
+        n_ = len(m["트렌치 없는 층"])
+        out["도면정답·트렌치 없는 층"] = f"{n_ - len(bad)}/{n_}" + (f" (길이를 낸 층 {', '.join(sorted(bad))})" if bad else "")
     return out
 
 
@@ -369,7 +512,7 @@ def compare(base, cur):
             continue
         if b == v:
             continue
-        if k.startswith(("재료분리대·", "트렌치·", "집수정·", "철물·", "방충망·", "금속근거·")):
+        if k.startswith(("재료분리대·", "트렌치·", "집수정·", "철물·", "방충망·", "금속근거·", "사다리·", "배연창·", "강화도어·", "철물 자료추정·")):
             changed.append(f"  {k}: {b} → {v}")       # 길이 값: 좋고 나쁨을 정할 기준이 없으므로 변경으로만
             continue
         if isinstance(b, str) and isinstance(v, str) and re.match(r"\s*\d+\s*/\s*\d+", b) and re.match(r"\s*\d+\s*/\s*\d+", v):
@@ -385,7 +528,7 @@ def compare(base, cur):
                 bucket = changed
             bucket.append(f"  {k}: {b} → {v}{note}")
         elif isinstance(v, (int, float)) and isinstance(b, (int, float)):
-            if k.endswith(("가짜 부호", "가짜 품목", "견적만 있는 부호", "도면만 있는 부호")):
+            if k.endswith(("가짜 부호", "가짜 품목", "견적만 있는 부호", "도면만 있는 부호", "잘못 확정한 줄")):
                 (worse if v > b else better).append(f"  {k}: {b} → {v}")       # 개수는 작을수록 좋다
             else:
                 (worse if abs(v - 1) > abs(b - 1) + 1e-9 else better).append(f"  {k}: {b} → {v}")   # 비율은 1에 가까울수록 좋다
@@ -442,6 +585,7 @@ if __name__ == "__main__":
               (f"  | 도면정답: 부호 {m['도면정답·부호 인식']} 크기 {m['도면정답·크기 일치']} 수량 {m['도면정답·수량 일치']} 가짜 {m.get('도면정답·가짜 부호', '-')}" + (f" 계단 {m['도면정답·계단 수']}" if '도면정답·계단 수' in m else "")
                + (f" 일람표수량 {m['도면정답·일람표수량']}" if '도면정답·일람표수량' in m else "")
                + (f" 플로어힌지 {m['도면정답·플로어힌지']}" if '도면정답·플로어힌지' in m else "")
+               + (f" 층별수량 {m['도면정답·층별수량']}" if '도면정답·층별수량' in m else "")
                if "도면정답·부호 인식" in m else "")
               + (f"  | 도면정답 철물: {m['도면정답·철물']} 가짜 품목 {m['도면정답·철물 가짜 품목']} 합계 {m['도면정답·철물 합계']}"
                  if "도면정답·철물" in m else ""))

@@ -7,7 +7,9 @@ CAD에서는 일람표 입면과 건물 입면이 모두 실제 치수(mm)로 �
 """
 import math
 import re
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
+from operator import itemgetter
 
 
 def _merge(intervals, gap):
@@ -41,6 +43,9 @@ class SegIndex:
             elif math.hypot(x1 - x0, y1 - y0) > tol * 3:
                 for (ax, ay) in ((x0, y0), (x1, y1)):
                     self.d[(round(ax / tol), round(ay / tol))].append((x0, y0, x1, y1))
+        # 되풀이 계산 보관(선을 다 넣고 만든 색인만. 빈 색인은 나중에 바로 채워 쓰므로 보관하지 않는다)
+        self.near = ({}, {}) if segments else None              # 가로 칸, 세로 칸 (결과 자체는 보관하지 않는다: 재어 보니 더 느렸다)
+        self.rows = None                                        # find_in_sheet 용 긴 가로선 목록
 
     def _cover(self, table, key_val, a, b):
         k = round(key_val / self.tol)
@@ -51,10 +56,52 @@ class SegIndex:
                     iv.append((max(s0, a), min(s1, b)))
         return sum(q - p for p, q in _merge(iv, self.tol))
 
+    def _cover_near(self, table, near, key_val, a, b):
+        """_cover 와 같은 값·형식. 시작점 순 늘어놓기는 후보를 거르는 데만 쓰고, 합치기·더하기는 _cover 그대로."""
+        tol = self.tol
+        k = round(key_val / tol)
+        e = near.get(k)
+        if e is None:
+            # (넣은 순서 번호, s0, s1, c). 번호는 칸 k-1, k, k+1, 칸 안은 넣은 순서
+            lst = [(n, *t) for n, t in enumerate(t for kk in (k - 1, k, k + 1) for t in table.get(kk, ()))]
+            lst.sort(key=itemgetter(1))
+            ends, top = [], -math.inf
+            for t in lst:
+                if t[2] > top:
+                    top = t[2]
+                ends.append(top)
+            e = near[k] = (lst, [t[1] for t in lst], ends)
+        lst, starts, ends = e
+        hit = []
+        for i in range(bisect_right(ends, a), bisect_left(starts, b)):
+            t = lst[i]
+            if t[2] > a and abs(t[3] - key_val) <= tol:
+                hit.append(t)
+        if not hit:
+            return 0
+        if len(hit) == 1:                                   # 하나뿐이면 _cover 의 sum 은 0 + (q - p) (형식까지 같다)
+            _, s0, s1, _ = hit[0]
+            return 0 + ((b if b < s1 else s1) - (a if a > s0 else s0))
+        hit.sort()                                          # _cover 가 모으는 순서로 되돌린다
+        iv = [(a if a > s0 else s0, b if b < s1 else s1) for _, s0, s1, _ in hit]      # max(s0, a), min(s1, b)
+        return sum(q - p for p, q in _merge(iv, tol))
+
     def h_cover(self, y, a, b):
+        m = self.near
+        if m is not None and a <= b:
+            try:
+                return self._cover_near(self.h, m[0], y, a, b)
+            except Exception:
+                pass
         return self._cover(self.h, y, a, b)
 
     def v_cover(self, x, a, b):
+        m = self.near
+        if m is not None and a <= b:
+            try:
+                return self._cover_near(self.v, m[1], x, a, b)
+            except Exception:
+                pass
         return self._cover(self.v, x, a, b)
 
     def has_diag(self, x0, y0, x1, y1):
@@ -69,8 +116,9 @@ class SegIndex:
         return False
 
 
-def make_template(item, tol, origin=None):
+def make_template(item, tol, origin=None, clip=False):
     """일람표 칸에서 창 그림 형판 추출 → (W, H, [(kind, 상대좌표...)]).
+    clip: v70 유리칸바로잡기(derived). 외곽보다 양 끝이 2×tol 안으로만 긴 가로·세로 선은 버리지 않고 외곽에 맞춰 자른다.
     origin 에 빈 list 를 주면 외곽 왼쪽 위 (x0, y0) 를 담아 준다(v40 ① 여유선 치수 확인용)."""
     sh = getattr(item, "region_sheet", None)
     reg = getattr(item, "region", None)
@@ -88,11 +136,14 @@ def make_template(item, tol, origin=None):
     # 외곽 찾기: 길이≈W 가로선 + 그 끝에서 길이≈H 세로선
     tw, th = max(tol * 2, W * 0.012), max(tol * 2, H * 0.012)
     best = None
+    span = getattr(item, "frame_yspan", None)      # v68 p2: 높이를 창틀 치수로 바꾼 창은 그 치수 범위 안의 외곽만
     for a, b_, y in ix.hlist:
         for (xa, xb) in ((a, b_),):
             if abs((xb - xa) - W) > tw:
                 continue
             for y0 in (y, y - H):      # 이 선이 윗변 / 아랫변
+                if span and not (span[0] - th <= y0 and y0 + H <= span[1] + th):
+                    continue
                 lc = ix.v_cover(xa, y0, y0 + H)
                 rc = ix.v_cover(xa + W, y0, y0 + H)
                 sc = (lc + rc) / (2 * H)
@@ -108,7 +159,15 @@ def make_template(item, tol, origin=None):
         sx0, sy0, sx1, sy1 = s
         if not (x0 - tol <= min(sx0, sx1) and max(sx0, sx1) <= x0 + W + tol and
                 y0 - tol <= min(sy0, sy1) and max(sy0, sy1) <= y0 + H + tol):
-            continue
+            e = 2 * tol          # 조금 긴 창틀 선만. 바닥선·치수선·기둥 중심선은 더 길게 뻗는다
+            flat, up = abs(sy0 - sy1) <= tol * 0.5, abs(sx0 - sx1) <= tol * 0.5
+            ex, ey = e if flat else tol, e if up else tol      # 선의 길이 방향으로만 더 봐준다(창 밖 평행선은 받지 않음)
+            if not (clip and (flat or up) and
+                    x0 - ex <= min(sx0, sx1) and max(sx0, sx1) <= x0 + W + ex and
+                    y0 - ey <= min(sy0, sy1) and max(sy0, sy1) <= y0 + H + ey):
+                continue
+            sx0, sx1 = (min(max(v, x0), x0 + W) for v in (sx0, sx1))
+            sy0, sy1 = (min(max(v, y0), y0 + H) for v in (sy0, sy1))
         L = math.hypot(sx1 - sx0, sy1 - sy0)
         if L < min(W, H) * 0.04:
             continue
@@ -247,9 +306,32 @@ def inset_template(tpl, d, tol):
     return iw, ih, list(out.values())
 
 
-def _score(ix, parts, x0, y0):
-    tot = got = 0.0
+def _lengths(parts):
+    """(선마다 길이, 전체 길이, 가장 큰 상대 좌표). _score 가 더하는 순서 그대로.
+    길이가 음수인 선이 있으면 셋째 값이 None(남은 합이 상한이 아니므로 일찍 그만두지 않는다)."""
+    out, tot, big = [], 0.0, 0.0
     for p in parts:
+        L = p[3] - p[2] if p[0] in "hv" else math.hypot(p[3] - p[1], p[4] - p[2])
+        out.append(L)
+        tot += L
+        big = max(big, *map(abs, p[1:]))
+    return out, tot, None if any(L < 0 for L in out) else big
+
+
+def _score(ix, parts, x0, y0, lens=None, floor=0.0):
+    """floor: 남은 선이 다 맞아도 floor 에 못 미치는 것이 확실하면 그만두고 -1.0 (lens = _lengths(parts))."""
+    tot = got = 0.0
+    if lens and lens[2] is None:
+        lens = None
+    if lens:
+        rest = lens[1]
+        low = floor * rest - (abs(rest) * 1e-6 + 1e-6)     # 끝자리 오차 여유
+        low -= len(parts) * 8 * math.ulp(max(abs(x0), abs(y0), lens[2], 1.0))     # 겹친 길이는 좌표 끝자리만큼 어긋난다
+    for i, p in enumerate(parts):
+        if lens:
+            if got + rest < low:
+                return -1.0
+            rest -= lens[0][i]
         if p[0] == "h":
             L = p[3] - p[2]
             tot += L
@@ -301,32 +383,44 @@ def find_in_sheet(ix, tpl, min_score=0.8):
     variants = [parts, _mirror(parts, W)]
     tw = max(ix.tol * 2, W * 0.012)
     hits = []
-    # 외곽 윗변/아랫변 후보: 길이≈W 가로선 (끊긴 선은 이어 붙여서)
-    rows = defaultdict(list)
-    for a, b, y in ix.hlist:
-        rows[round(y / ix.tol)].append((a, b, y))
+    # 외곽 윗변/아랫변 후보: 길이≈W 가로선 (끊긴 선은 이어 붙여서). 이어 붙인 긴 선과 그 위 세로선은 색인마다 한 번만 만든다
+    if ix.rows is None:
+        rows = defaultdict(list)
+        for a, b, y in ix.hlist:
+            rows[round(y / ix.tol)].append((a, b, y))
+        runs = []
+        for k, lst in rows.items():
+            y = sum(v[2] for v in lst) / len(lst)
+            for a, b in _merge([(v[0], v[1]) for v in lst], ix.tol):
+                runs.append([a, b, y, None])
+        ix.rows = runs
     cands = set()
-    for k, lst in rows.items():
-        y = sum(v[2] for v in lst) / len(lst)
-        for a, b in _merge([(v[0], v[1]) for v in lst], ix.tol):
-            if b - a + tw >= W:
-                # 이어진 긴 선 위의 모든 시작점 후보(세로선 위치)를 시도
-                xs = {a}
-                for kk in range(round(a / ix.tol) - 1, round(b / ix.tol) + 2):
-                    for s0, s1, x in ix.v.get(kk, ()):
-                        if a - ix.tol <= x <= b - W + tw and s0 - ix.tol <= y <= s1 + ix.tol:
-                            xs.add(x)
-                for x in xs:
-                    if x + W <= b + tw:
-                        cands.add((round(x, 0), round(y, 0)))
+    for run in ix.rows:
+        a, b, y, vx = run
+        if b - a + tw >= W:
+            # 이어진 긴 선 위의 모든 시작점 후보(세로선 위치)를 시도
+            if vx is None:
+                vx = run[3] = list(dict.fromkeys(
+                    x for kk in range(round(a / ix.tol) - 1, round(b / ix.tol) + 2)
+                    for s0, s1, x in ix.v.get(kk, ())
+                    if a - ix.tol <= x and s0 - ix.tol <= y <= s1 + ix.tol))
+            xs = {a}                                       # 넣는 순서가 앞 버전과 같아야 후보 도는 순서가 같다
+            end = b - W + tw
+            for x in vx:
+                if x <= end:
+                    xs.add(x)
+            for x in xs:
+                if x + W <= b + tw:
+                    cands.add((round(x, 0), round(y, 0)))
+    lens = [_lengths(v) for v in variants]
     for x, y in cands:
         for y0 in (y, y - H):
             # 빠른 거르기: 좌우 세로 외곽선
             if ix.v_cover(x, y0, y0 + H) < H * 0.6 or ix.v_cover(x + W, y0, y0 + H) < H * 0.6:
                 continue
             best = None
-            for v in variants:
-                rec = _score(ix, v, x, y0)
+            for v, ln in zip(variants, lens):
+                rec = _score(ix, v, x, y0, ln, 0.6)
                 if rec < 0.6:
                     continue
                 prec = _precision(ix, v, x, y0, W, H)

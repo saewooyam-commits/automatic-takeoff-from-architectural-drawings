@@ -6,6 +6,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
+from . import xlsx_text  # noqa: F401  (도면 글의 제어 글자를 셀에 쓸 때 거른다)
 from .tags import floors_matching
 
 THIN = Side(style="thin", color="999999")
@@ -15,6 +16,20 @@ OK = PatternFill("solid", fgColor="E2EFDA")
 WARN = PatternFill("solid", fgColor="FFF2CC")
 BAD = PatternFill("solid", fgColor="F8CBAD")
 FONT = "맑은 고딕"
+
+
+def _glass_cell(it):
+    """창호물량 '유리/마감' 칸. v58 (계획 4번): 유리 범위 검산을 거친 부호는 자기 칸 '유리 및 마감' 행과 같은 판정을 적는다.
+    검산하지 않은 부호는 v57 그대로."""
+    ev = getattr(it, "glass_review", None)
+    if ev is None or getattr(ev, "extent", None) is None:
+        return it.glass or getattr(ev, "glass", "")
+    g = ev.glass or it.glass or ""
+    if not ev.extent.get("ok"):
+        return f"{g} [면적 빈칸(유리 범위 미확인)]"
+    if ev.glass_label and ev.glass_label.startswith("종류 확인"):
+        return f"{g} [{ev.glass_label}]"
+    return g
 
 
 def _sheet(wb, title, headers, widths):
@@ -165,25 +180,59 @@ def cross_check(items, plan_counts, plan_notes):
     return out
 
 
+# v65: 문 번호 목록(한 줄 = 문 하나)의 문은 평면도에서 세지 않은 것이지 평면도에 없는 것이 아니다(R현장두 판은 창호평면도에 번호가 있다)
+DL_STATUS = "평면도에서 세지 않음"
+DL_MEMO = "문 번호 목록의 층 범위·비고로 계산한 수량(평면도 번호는 여기서 세지 않음)"
+# '문 일람표의 줄 수로 낸 수량' 은 견적서 초안(estimate_out.WIN_RULES)이 수량을 보류하는 근거로 찾는 글이다. 빼면 초안에 수량이 실린다
+DL_VERIFY = "검산 못 함: 문 일람표의 줄 수로 낸 수량에 층 범위와 비고의 개소를 곱한 것(평면도 번호는 여기서 세지 않음)"
+
+
+SIZE_VERIFY = "검산 못 함: 단위세대 평면도에서 센 부호라 층 평면도와 맞춰 보지 않음"
+
+
 def _cross_check(items, plan_counts, plan_notes):
     out = {}
+    size_q = (getattr(plan_counts, "size_units", None) or {}).get("qty", {})      # v68 크기부호: 층 평면도가 아니라 단위세대 평면도에서 셈
     for it in items:
         per = plan_counts.get(it.code, Counter())
         tot = sum(per.values())
+        if it.code in size_q and not tot:
+            n = size_q[it.code][0]
+            out[it.code] = ((n, "세대 평면도", "단위세대 평면도 부호 × 세대수") if n is not None
+                            else (0, "확인", "단위세대 평면도에 부호가 있으나 수량을 정하지 못함"))
+            continue
         floors_with_tag = len([f for f, v in per.items() if v])
         sq = getattr(it, "sched_qty", it.qty)            # 일람표 원래 수량 (최종 채택값이 아니라)
+        if sq is not None and getattr(it, "sched_qty_cmp_only", False):
+            # v46 (3): 라벨 옆 맨숫자로 읽은 일람표 개수는 비교 전용(채택하지 않음)
+            if tot == sq:
+                out[it.code] = (tot, "일치", "일람표 수량 칸(단위 없는 숫자)과 같음")
+            elif tot == 0:
+                out[it.code] = (tot, "평면도 미표기", f"평면도에 부호 없음 — 일람표 수량 칸 {sq:g} 는 비교 전용(채택 안 함)")
+            else:
+                out[it.code] = (tot, "불일치", f"층별 수량 확인 필요 (일람표 수량 칸 {sq:g} 는 비교 전용, 수량은 평면도 기준)")
+            continue
         if sq is None and tot:
             # 일람표에 수량을 안 적는 도면이 많다 → 평면도 집계가 정상 경로. '확인'은 정말 볼 것에만 쓴다
             out[it.code] = (tot, "평면도 집계", "일람표에 수량 표기 없음")
         elif sq is None:
             out[it.code] = (tot, "확인", "일람표·평면도 어디에도 수량 없음")
+        elif tot == 0 and getattr(it, "layout", "") == "doorlist":
+            out[it.code] = (None, DL_STATUS, DL_MEMO)          # 센 수가 없으므로 0 이 아니라 빈칸
         elif tot == sq:
             out[it.code] = (tot, "일치", "")
+        elif tot == 0 and getattr(it, "struck_out", False) and it.qty is None:
+            # v67 (a7): X표로 지운 일람표 칸 — 일람표 개수를 채택하지 않았다
+            out[it.code] = (tot, "일람표에서 지워진 부호", f"평면도에 부호 없음, 일람표 칸에 X표 — 일람표 개수 {sq:g} 는 채택 안 함")
         elif tot == 0:
-            memo = "평면도에 부호 없음"
-            if plan_notes:
-                memo += f" (도면 주석: {plan_notes[0]})"
-            out[it.code] = (tot, "평면도 미표기", memo + " → 일람표 수량 채택")
+            # a11: 그림 수가 일람표와 같더라도 실제 채택한 근거를 쓴다. 초안에서 찾는 문구 뒤에 주석을 둔다.
+            pw = (getattr(plan_counts, "planwin", None) or {}).get(it.code)
+            note = f" (도면 주석: {plan_notes[0]})" if plan_notes else ""
+            if pw and pw.get("qty") and it.qty == pw["qty"]:
+                memo = "평면도에 부호 없음 → 층 평면도 창 그림 수 채택" + note
+            else:
+                memo = "평면도에 부호 없음" + note + " → 일람표 수량 채택"
+            out[it.code] = (tot, "평면도 미표기", memo)
         elif tot > sq and floors_with_tag > 1 and \
                 ((it.type in ("ACW", "CW", "SCW") and (it.height or 3000) >= 3000) or max(it.width or 0, it.height or 0) >= 10000):
             out[it.code] = (tot, "다층 연속", f"여러 층 평면에 반복 표기({floors_with_tag}개 층) - 한 덩어리 커튼월로 판단, 일람표 수량 채택")
@@ -287,7 +336,7 @@ def size_status(it, e):
 #  입면도 모양 찾기는 일람표 그림과 같은 크기·모양인 곳(후보)이 입면도에 몇 곳 있는지만 센다. 입면도에 부호 글자가 없는 현장이 많아
 #  후보가 그 부호·그 층·그 자리의 창인지는 대조하지 않는다 → 창·커튼월에는 '확정' 을 쓰지 않는다.
 #  두 수(후보 N곳 / 채택 M개)는 어느 경우에도 남긴다. 판단 재료는 elevmatch.match_elevations 가 붙이는 it.elev_profile.
-ELEV_NOTE = "※ 채택 근거의 '입면도 검산 일치'는 입면도 후보 수와 채택 수가 같다는 뜻입니다. 부호·층·자리는 대조하지 않았습니다."
+ELEV_NOTE = "※ 채택 근거의 '입면도 후보 N곳'은 일람표 그림과 모양이 같은 곳을 입면도에서 센 수입니다. 부호·층·자리는 대조하지 않았습니다."
 _ELEV_ADOPTED = re.compile(r"^입면도 모양 일치 \d+개 \(평면도에 부호 없음|입면도 \d+개 채택")
 
 
@@ -349,9 +398,36 @@ def _elev_verify_text(it, e_n, basis):
     return f"{pair} (부호·층·자리 미확인)"
 
 
+def _places_memo(items, meta):
+    """문일람표의 개소와 창호평면도의 그 번호 수가 다른 문 줄(철물 쪽이 견준 것) → {id(줄): [메모]}. 창호물량 시트에만 적는다(수량과 다른 판정은 그대로).
+    장·번호·크기·층(층 글 + 실명)이 다 맞고 철물 줄과 창호 줄이 1:1 일 때만 적는다. 견적서 초안이 '확인 필요' 를 보고 수량을 비우므로 '확인' 이라고만 적는다."""
+    sq = lambda t: re.sub(r"\s", "", t or "")
+
+    def key(no):
+        no = re.sub(r"[\s\-]", "", no or "").upper()
+        return "D" + no if no.isdigit() else no
+    doors = [it for it in items if getattr(it, "layout", "") == "doorlist" and getattr(it, "region_sheet", None) is not None]
+    pairs = []
+    for r in (meta.get("_hw_set") or {}).get("rows") or ():
+        f = r.get("frame")
+        got = [it for it in doors if f is not None and (it.region_sheet.source, it.region_sheet.index) == (f.source, f.index)
+               and key(it.code) == key(r.get("no")) and (it.width, it.height) == (r.get("w"), r.get("h"))
+               and r.get("floor") and sq(it.location) == sq(r["floor"]) + sq(r.get("room"))]
+        pairs.append((r, got))
+    used = Counter(id(it) for _, got in pairs for it in got)
+    out = {}
+    for r, got in pairs:
+        m = re.match(r"목록 (\d+) / 평면도 (\d+)\(", r.get("places_cmp") or "")
+        if m and m.group(1) != m.group(2) and len(r.get("fls") or ()) == 1 and len(got) == 1 and used[id(got[0])] == 1:
+            out[id(got[0])] = [f"문일람표 {m.group(1)}개소 / 창호평면도에 이 번호 {m.group(2)}개 — 확인"]
+    return out
+
+
 def write_report(path, items, plan_counts, plan_notes, est, meta, derived=None, metal=None):
     wb = Workbook()
     wb.remove(wb.active)
+    dup = meta.get("_dup_doors") or {}            # v65 나: 창호 부호와 두 번 든 문 번호 줄의 대조(dup_doors 가 만든 것만 적는다)
+    void = dup.get("void") or {}                  # 비운 문 번호 줄 → 메모
 
     # 1. 창호물량
     floors = []
@@ -362,18 +438,32 @@ def write_report(path, items, plan_counts, plan_notes, est, meta, derived=None, 
     if all(re.match(r"^(\S+ )?(B\d+|PIT|\d+F|RF|PH|ATTIC)$", f) for f in floors):
         from .tags import floor_sort_key
         floors.sort(key=floor_sort_key)       # 평면도 집계로 채운 층 이름은 지하→지상→지붕 순서로
+    pieces_on = meta.get("_pieces") is not None        # v44 2단계: rules '자료추정'.'조각규격' 이 켜져 있을 때만 '조각 규격' 칸(맨 끝)
     ws = _sheet(wb, "창호물량",
                 ["부호", "명칭", "위치", "W(mm)", "H(mm)", "면적(㎡/개)"] + floors +
-                ["수량(계)", "총면적(㎡)", "둘레(m/개)", "프레임", "유리/마감", "부속철물", "근거도면", "메모"],
-                [9, 24, 20, 8, 8, 9] + [6] * len(floors) + [8, 10, 9, 36, 40, 26, 16, 36])
+                ["수량(계)", "총면적(㎡)", "둘레(m/개)", "프레임", "유리/마감", "부속철물", "근거도면", "메모"] + (["조각 규격"] if pieces_on else []),
+                [9, 24, 20, 8, 8, 9] + [6] * len(floors) + [8, 10, 9, 36, 40, 26, 16, 36] + ([30] if pieces_on else []))
+    places = _places_memo(items, meta)
     for it in items:
-        per = (it.width + it.height) * 2 / 1000 if it.width and it.height else None
+        per = ((getattr(it, "caulk_w", None) or it.width) + it.height) * 2 / 1000 if it.width and it.height else None
+        if per and getattr(it, "caulk_per", None):       # v67(갈래 d): 조각 둘레로 낸 창(derived.piece_caulk)
+            per = it.caulk_per["per"]
+        pc = getattr(it, "pieces", None) if pieces_on else None
+        area = it.area_m2
+        if pc and pc.get("area_on"):
+            area = pc["area"]                  # 면적은 조각 합(빈 구간 제외, 산출기준 3절). W·H·둘레는 그대로
+        elif getattr(it, "shape_hold", None):  # 크기를 바로잡아 조각 모양을 잃은 창(dupsize): 바깥 네모로 내지 않는다
+            area = None
+        if pieces_on and getattr(it, "piece_hold", None):
+            area = None                        # v68 n14: 조각이 지금 폭과 안 맞음 → 외곽 네모로 대신하지 않고 비움
+        nd = 4 if pc and pc.get("area_on") else 3
         ws.append([it.code, it.name, it.location, it.width, it.height,
-                   round(it.area_m2, 3) if it.area_m2 else None] +
+                   round(area, nd) if area else None] +
                   [it.qty_by_floor.get(f) for f in floors] +
-                  [it.qty, round(it.area_m2 * it.qty, 3) if it.area_m2 and it.qty else None,
+                  [it.qty, round(area * it.qty, nd) if area and it.qty else None,
                    round(per, 2) if per else None,
-                   it.frame, it.glass, it.hardware, it.sheet, "; ".join(it.notes)])
+                   it.frame, _glass_cell(it),
+                   it.hardware, it.sheet, "; ".join(it.notes + places.get(id(it), []))] + ([pc["spec"] if pc else None] if pieces_on else []))
     _style_rows(ws)
     n = ws.max_row
     ws.append(["합계"] + [None] * (5 + len(floors)) +
@@ -383,6 +473,7 @@ def write_report(path, items, plan_counts, plan_notes, est, meta, derived=None, 
         c.font = Font(name=FONT, bold=True)
 
     # 2. 교차검증
+    size_q = (getattr(plan_counts, "size_units", None) or {}).get("qty", {})      # v68 크기부호
     cc = cross_check(items, plan_counts, plan_notes)
     elev = getattr(plan_counts, "elev", None)
     hits = getattr(plan_counts, "elev_hits", {}) or {}
@@ -407,11 +498,16 @@ def write_report(path, items, plan_counts, plan_notes, est, meta, derived=None, 
         # v39: 창·커튼월의 입면도 결과는 '확정' 없이 '입면도 후보 N곳 / 채택 M개' (_elev_verify). 문의 '확정: 두 번째 집계도' 는 그대로.
         is_door = bool(re.search(r"D$|DOOR|^D", it.type or "")) or getattr(it, "layout", "") == "doorlist"
         if getattr(it, "layout", "") == "doorlist":
-            vf = "검산 못 함: 문 일람표의 줄 수로 낸 수량(평면도에서 다시 세지 않음)"
+            vf = DL_VERIFY
+        elif is_door and it.code in (getattr(plan_counts, "p3_moved", None) or {}):
+            vf = f"사람이 볼 것: {plan_counts.p3_moved[it.code]} — 두 번째 집계(평면도 글) {alt.get(it.code, 0)}"
         elif is_door:
             a2 = alt.get(it.code)
-            vf = ("검산 못 함: 평면도에 부호 없음" if not a2 and not tot else
+            vf = (SIZE_VERIFY if it.code in size_q and not tot else
+                  "검산 못 함: 평면도에 부호 없음" if not a2 and not tot else
                   f"확정: 두 번째 집계도 {a2}" if a2 == it.qty else f"사람이 볼 것: 두 번째 집계 {a2} ≠ 채택 {it.qty:g}" if it.qty is not None else "")
+        elif it.code in size_q and not tot:
+            vf = SIZE_VERIFY
         else:
             if it.code not in tpls:
                 vf = "검산 못 함: 입면도에서 이 창 모양을 찾을 형판 없음"
@@ -430,6 +526,8 @@ def write_report(path, items, plan_counts, plan_notes, est, meta, derived=None, 
             hs = hits.get(it.code, [])
             row += [len(hs) if it.code in tpls else "형판 없음",
                     ", ".join(f"{h[0]}:({h[2]:.0f},{h[3]:.0f})" for h in hs[:12])]
+        if it.code in void:
+            row[3], row[7], row[8] = "중복 제외", void[it.code], "문번호_대조 시트"
         ws.append(row)
         ws.cell(ws.max_row, 4).fill = {"일치": OK, "불일치": BAD}.get(st, WARN)
     _style_rows(ws)
@@ -444,13 +542,17 @@ def write_report(path, items, plan_counts, plan_notes, est, meta, derived=None, 
 
     # 3. 견적비교
     if est is not None:
-        matched, left = match_estimate(items, est)
+        matched, left = match_estimate([it for it in items if it.code not in void] if void else items, est)
         ws = _sheet(wb, "견적비교",
                     ["부호", "도면 W×H", "도면 수량", "견적 품목", "견적 규격", "견적 수량", "매칭 방법",
                      "수량 판정", "크기 판정", "메모", "견적 행"],
                     [9, 13, 9, 18, 30, 9, 22, 10, 10, 40, 8])
         for it in items:
             m = matched.get(it.code)
+            if it.code in void:
+                ws.append([it.code, f"{it.width}×{it.height}", it.qty, None, None, None, "-", "중복 제외", "-", void[it.code], None])
+                ws.cell(ws.max_row, 8).fill = WARN
+                continue
             if not m:
                 ws.append([it.code, f"{it.width}×{it.height}", it.qty, None, None, None, "-",
                            "견적 없음", "-", "견적서에 해당 부호 없음", None])
@@ -486,14 +588,100 @@ def write_report(path, items, plan_counts, plan_notes, est, meta, derived=None, 
                        hw_group(k) if not str(k).startswith(("유리", "창호주위")) else None])
         ws.append(["※ 철물 줄 이름은 일람표 원문 낱말과 단위 그대로다(묶음은 참고). 개수가 적히지 않은 품목, 기본값(문짝당기본)은 넣지 않았다 → 파생물량_부호별 '철물 확인' 칸. "
                    "'적용 단위 확인' 줄은 양개문에 1EA·1조로 적힌 것(문 전체당인지 짝당인지 미확인)이라 확정 합계와 따로 둔다."])
+        # v44 2단계: 조각 규격 창은 유리 면적·코킹 길이가 W×H 기준이라 실제와 다르다(값은 바꾸지 않고 표시만)
+        pc_codes = {it.code: it.pieces for it in items if getattr(it, "pieces", None)} if meta.get("_pieces") is not None else {}
+        from .pieces import glass_warn
+        # v60 (다)19: 창틀 없는 구간을 빼고 유리를 못 낸 부호(유리 칸 빈칸)는 '유리 면적은 조각 합 사용' 줄에 넣지 않고 따로 적는다
+        _gl = {d.get("부호"): d.get("유리") for d in detail}
+        pc_blank = {c: p for c, p in pc_codes.items() if (p.get("frameless") or "frame_checks" in p)
+                    and p.get("glass_on") and not _gl.get(c)}
+        pc_codes_w = {c: p for c, p in pc_codes.items() if c not in pc_blank}
+        if pc_blank:
+            ws.append(["※ 조각 규격 창(창틀 없는 구간 제외): 창호 면적은 조각 합, 유리 면적은 미산출(유리_확인자리 판정 참고): "
+                       + ", ".join(f"{c}({p['spec']})" for c, p in pc_blank.items())])
+        if pc_codes_w:
+            # v56: '파생유리_조각합사용' 이 켜져 있으면 유리 줄은 조각 합, 코킹 줄만 W×H (꺼져 있으면 v55 문구 그대로)
+            g_on = any(p.get("glass_on") for p in pc_codes_w.values())
+            # v62: 큰 틀 문짝을 뺀 부호는 조각 합 그대로가 아니다
+            _dout = [f"{it.code} {it.glass_review.door_out:.2f}㎡" for it in items if it.code in pc_codes_w and getattr(getattr(it, "glass_review", None), "door_out", 0)]
+            _dtxt = f"(문짝 유리를 뺀 부호는 조각 합에서 그 면적을 뺀 값: {', '.join(_dout)})" if _dout else ""
+            # v67: 조각 둘레로 낸 부호가 있으면 첫머리의 '코킹 길이는 W×H 기준' 을 실제와 맞춘다
+            _cp = [it for it in items if it.code in pc_codes_w and getattr(it, "caulk_per", None)]
+            _head = glass_warn(g_on)
+            if _cp:
+                _way = ("코킹 길이는 조각 둘레 기준" if len(_cp) == len(pc_codes_w) else "코킹 길이는 부호마다 다름(뒤에 적음)")
+                _head = (_head.replace("유리 면적·코킹 길이는 W×H 기준이라 실제와 다름, 확인", "유리 면적은 W×H 기준이라 실제와 다름, 확인. " + _way)
+                         .replace("코킹 길이는 W×H 기준이라 실제와 다름, 확인", _way + ", 확인"))
+            ws.append([f"※ {_head}: " + ", ".join(f"{c}({p['spec']})" for c, p in pc_codes_w.items())
+                       + (" — 위 유리 줄에는 이 부호의 조각 합 면적" + _dtxt + (", 코킹 줄에는 조각 둘레로 낸 부호(" + ", ".join(it.code for it in items if getattr(it, "caulk_per", None)) + ")는 그 값" + ("" if len(_cp) == len(pc_codes_w) else ", 나머지는 W×H 둘레 값이 들어 있음") + "(파생물량_부호별 '조각 규격 확인' 칸)"
+                                                                                  if any(getattr(it, "caulk_per", None) for it in items) else ", 코킹 줄에는 W×H 둘레 값이 들어 있음(파생물량_부호별 '조각 규격 확인' 칸)") if g_on
+                          else " — 위 유리·코킹 줄에 이 부호의 W×H 값이 들어 있음(파생물량_부호별 '조각 규격 확인' 칸)")])
+        # v44 3단계: 강화도어 줄(금속물량)의 문짝 유리가 위 유리 줄에도 들어 있다(빼지 않고 표시만)
+        ov = meta.get("_tempered_overlap") or []
+        tg = meta.get("_tempered_glass")
+        if tg is not None:
+            # v47: 강화도어 문짝 유리 뺌(사용자 확정 2026-12-09)·못 가른 부호·후보 문·강화도어 아닌 문 유리를 '※ [줄 이름] …' 로
+            from .tempered_glass import note_lines
+            for ln in note_lines(tg):
+                ws.append([ln])
+        elif ov:
+            ws.append(["※ 강화도어 유리와 유리 줄이 겹칠 수 있음 — 금액 합산 전 확인: " + ", ".join(ov)
+                       + " 의 문짝 유리가 위 유리 줄(W×H 면적)에 들어 있고 금속물량 '강화도어' 줄에도 문짝으로 있음(문짝 유리만 가를 수 없어 빼지 않음)"])
+        from .notices import ROW_COLS, row_out, row_word
+        try:
+            gr_out = meta.get("_glass_row_out") or row_out(items, detail, meta.get("_rules"), summ=summ)      # v64: 유리 행의 글(notices.apply 가 확인사항과 같이 만들어 둔 것)
+        except Exception:                          # 글 때문에 엑셀을 못 쓰지 않게(수량은 이미 위에 적었다)
+            gr_out = {"notes": [], "sheet": []}
+        for ln in gr_out["notes"]:
+            ws.append([ln])
+        for ln in meta.get("_size_notes") or ():      # v68 크기부호: 유리 섞임·빠짐(takeoff/sizecode.notices)
+            ws.append(["※ " + ln])
+        for ln in meta.get("_d_notes") or ():      # v67(갈래 d): 검산·유리주위코킹 빈 부호·창호주위코킹 갈래(takeoff/selfcheck.py)
+            ws.append([ln])
         _style_rows(ws)
+        pc_col = meta.get("_pieces") is not None
+        row_col = any(d.get("유리 행 판정") for d in detail)          # v64: 유리 행 판정이 있는 현장에만
         ws2 = _sheet(wb, "파생물량_부호별", ["부호", "W", "H", "수량", "둘레(m/개)", "창호주위코킹", "창호주위충전",
-                                          "유리", "유리겹", "유리칸", "유리주위코킹", "문짝", "철물", "철물 출처", "철물 확인"],
-                     [9, 8, 8, 7, 10, 12, 12, 26, 7, 7, 12, 7, 40, 12, 70])
+                                          "유리", "유리겹", "유리칸", "유리주위코킹", "문짝", "철물", "철물 출처", "철물 확인"] + (["조각 규격 확인"] if pc_col else []) + (["유리 행 확인"] if row_col else []),
+                     [9, 8, 8, 7, 10, 12, 12, 26, 7, 7, 12, 7, 40, 12, 70] + ([50] if pc_col else []) + ([60] if row_col else []))
+        ovs = set(meta.get("_tempered_overlap") or []) if meta.get("_tempered_glass") is None else set()   # v47: 칸 글은 tempered_glass 가 이미 고침
         for d in detail:
+            if d.get("부호") in ovs and d.get("유리"):
+                d = dict(d, 유리=f"{d['유리']} [강화도어 줄과 겹칠 수 있음]")
             ws2.append([d.get(c) for c in ("부호", "W", "H", "수량", "둘레(m/개)", "창호주위코킹", "창호주위충전",
-                                          "유리", "유리겹", "유리칸", "유리주위코킹", "문짝", "철물", "철물 출처", "철물 확인")])
+                                          "유리", "유리겹", "유리칸", "유리주위코킹", "문짝", "철물", "철물 출처", "철물 확인")]
+                       + ([(f"{pc_codes[d.get('부호')].get('_glass_word') or glass_warn(pc_codes[d.get('부호')].get('glass_on'))} (조각 규격 {pc_codes[d.get('부호')]['spec']})"
+                            + (f"; {d['조각 유리 확인']}" if d.get("조각 유리 확인") else "")
+                            if d.get("부호") in pc_codes else None)] if pc_col else [])
+                       + ([": ".join(x for x in (row_word(d), d.get("유리 행 확인")) if x) if d.get("유리 행 판정") else None] if row_col else []))
         _style_rows(ws2)
+        # v50: 유리문(강화도어 포함) 문짝 유리를 뺀 근거 — 부호별(사용자 확정 2026-12-09). v50 스위치가 꺼져 있으면 시트 없음(v49 와 같음)
+        if tg is not None and tg.get("door_on"):
+            from .tempered_glass import SHEET_HEAD, SHEET_WIDTH, sheet_rows
+            ws3 = _sheet(wb, "유리문_유리", SHEET_HEAD, SHEET_WIDTH)
+            for r in sheet_rows(tg):
+                ws3.append(r)
+            _style_rows(ws3)
+
+        from .glass_review import review_rows
+        review = list(review_rows(items, derived, tg))
+        glass_rows = gr_out["sheet"]               # v64: 유리 행 판정(채움·보류·뺌·확인·못읽음). 없으면 시트는 v63 과 같다
+        if review or glass_rows:
+            wg = _sheet(wb, "유리_확인자리",
+                        ["부호", "근거도면", "채택 수량", "판정", "명칭 및 형식", "유리 및 마감 원문",
+                         "뺀 면적 ㎡", "파생물량 유리", "판정 근거·확인할 점", "사양 좌표 X, Y"] + (ROW_COLS if glass_rows else []),
+                        [14, 27, 10, 15, 36, 56, 12, 60, 60, 21] + ([20, 24, 18, 30, 16, 16] if glass_rows else []))
+            for row in review:
+                wg.append(row)
+                wg.row_dimensions[wg.max_row].height = 76
+            for row in glass_rows:                 # 행 높이는 글 길이로(부호가 많은 현장에서 시트가 길어지지 않게)
+                wg.append(row)
+                wg.cell(wg.max_row, len(row) - 1).number_format = "#,##0.00"
+                wg.cell(wg.max_row, len(row)).number_format = "#,##0.000000"      # 반올림 전 값(초안의 합계가 물량 합계와 같게)
+                n_ = max(-(-sum(2 if ord(ch) > 0x2000 else 1 for ch in str(row[k] or "")) // w) for k, w in ((4, 34), (5, 54), (7, 58), (8, 58), (13, 28)))
+                wg.row_dimensions[wg.max_row].height = min(409, max(18, 14 * n_ + 4))
+            _style_rows(wg)
+            wg.auto_filter.ref = wg.dimensions
 
     # 3-2. 금속물량
     if metal is not None:
@@ -525,33 +713,49 @@ def write_report(path, items, plan_counts, plan_notes, est, meta, derived=None, 
         sets = hws.get("sets") or {}
         for n, r in enumerate(hws["rows"], 1):
             s = r.get("set") or r.get("set_raw")
-            items = " ; ".join(f"{q}×{d}" for q, c, d, m in (sets.get(r.get("set")) or {}).get("items", [])) if r.get("set") in sets else ""
+            set_items = " ; ".join(f"{q}×{d}" for q, c, d, m in (sets.get(r.get("set")) or {}).get("items", [])) if r.get("set") in sets else ""
             if "codes" in r:          # Q현장식
                 code, loc, cnt = "/".join(r["codes"]) or r.get("type", ""), f"{r.get('frm', '')} → {r.get('to', '')}", r.get("qty_raw")
                 size = f"{r['w']}x{r['h']}" if r.get("w") and r.get("h") else ""
             else:                     # R현장식
-                code, loc, cnt = r.get("ref", ""), r.get("room", ""), r.get("n")
+                code, loc, cnt = r.get("ref", ""), r.get("room", ""), None if r.get("places_why") else r.get("doors", r.get("n"))
                 size = r.get("size", "")
             f = r.get("frame")
             ws.append([n, f"{getattr(f, 'index', '')}:{getattr(f, 'title', '')}", (r.get("floor") or "") + (" (이어짐)" if r.get("floor_note") else ""),
-                       r.get("no"), code, size, loc, cnt, s, items, r.get("status"), r.get("why"), r.get("plan_cmp")])
+                       r.get("no"), code, size, loc, cnt, s, set_items, r.get("status"), r.get("why"), r.get("plan_cmp")])
             st = str(r.get("status") or "")
             ws.cell(ws.max_row, 11).fill = OK if st == "확정" else WARN if st.startswith("확정") or "후보" in st else BAD
         _style_rows(ws)
-        ws.append([f"※ {hws.get('kind')}. 확정 = 같은 부호·층 묶음에서 도어일람표 문 수가 평면도 수량과 같은 줄(R현장식은 그 층 평면도에 문 번호가 있는 줄). "
+        # v63 ②: 큰 틀 문짝으로 확정한 줄이 있는 결과에만 그 판정의 뜻을 적는다
+        big_ = ("'일람표 그림 문짝 N짝 = 도어일람표 N, 평면도 문 자리는 대조하지 않음' = 평면도에는 틀 하나로 적힌 큰 틀에서, "
+                "일람표 그림의 문짝을 모두 확인한 수가 도어일람표 문 수와 같은 줄. "
+                if any(str(r.get("status") or "").startswith("확정(일람표 그림 문짝") for r in hws["rows"]) else "")
+        # v65: R현장식은 비고에 개소가 적힌 줄을 평면도 번호 자리 수와 견준다(Q현장식 결과의 글은 그대로)
+        sc_ = str(hws.get("kind") or "").startswith("R현장식")
+        ws.append([f"※ {hws.get('kind')}. 확정 = 같은 부호·층 묶음에서 도어일람표 문 수가 평면도 수량과 같은 줄(R현장식은 그 층 평면도에 문 번호가 있는 줄"
+                   + (". 비고에 'N개소' 가 적힌 줄은 그 층 창호평면도에 찍힌 번호 자리 수가 N 과 같을 때만 문 N개로 확정하고, 다르면 문 수를 비우고 '목록 N / 평면도 M' 을 적는다. "
+                      "비고에 개소가 없는 줄은 문 1개로 보며 번호 자리 수는 견주지 않는다" if sc_ else "") + "). "
                    "'SET 여럿' 은 문 수는 맞지만 어느 문이 어느 SET 인지 평면도로 대조할 수 없어 모든 SET 에 같은 개수로 든 품목만 확정했다. "
                    "노란 '확정(…)' 은 프로그램이 도면끼리 대조해 확정한 줄이다: '부호 묶음' = 도어일람표에 없는 접미 부호(FSD-3A 등)의 평면도 수를 더해 층별 수·실 이름 자리·규격·SET 가 모두 맞은 줄, "
                    "'단위세대 전개' = 단위세대 평면도의 부호 수 × 층 평면도의 세대 TYPE 수가 도어일람표·창호일람표 개소와 맞은 줄, "
-                   "'16개 층' 등 = 기준층 묶음('지상 2~17층')의 문 번호가 묶음의 층별 창호평면도마다 같은 자리에 한 번씩 있는 줄. "
-                   "대조를 통과하지 못한 기준층 묶음은 층수 배 후보로만 두고 확정 합계에 넣지 않는다. 읽은 도곽: " + ", ".join(hws.get("frames") or [])])
+                   "'16개 층' 등 = 기준층 묶음('지상 2~17층')의 문 번호가 묶음의 층별 창호평면도마다 같은 자리에 한 번씩 있는 줄" + ("(비고에 개소가 적힌 줄은 들지 않음)" if sc_ else "") + ". "
+                   + big_ + "대조를 통과하지 못한 기준층 묶음은 층수 배 후보로만 두고 확정 합계에 넣지 않는다. 읽은 도곽: " + ", ".join(hws.get("frames") or [])])
 
     # 3-5. 금속 ③ 방충망 1단계 (v34): 근거 줄과 부호별 칸 표기. 수량은 내지 않는다(세는 방법 확인 전)
     scr = meta.get("_screen") or None
     if scr and scr.get("rows"):
         ws = _sheet(wb, "방충망_근거", ["번호", "근거 종류", "도면 파일", "도곽 번호·제목", "위치", "원문", "연결된 부호(확실할 때만)", "출처 장 수·곳 수", "비고"],
                     [6, 22, 28, 30, 40, 50, 18, 12, 50])
-        for n, r in enumerate(scr["rows"], 1):
-            ws.append([n, r.get("종류"), r.get("파일"), r.get("도곽"), r.get("위치"), r.get("원문"), r.get("부호"), r.get("출처"), r.get("비고")])
+        n, n_o = 0, 0
+        for r in scr["rows"]:
+            # v52: '바깥벽 대조(평면도)' 줄은 표기 근거가 아니라 대조 결과라 번호를 '대조N' 으로 따로 매긴다(근거 수·견적서 초안 표시 횟수에 넣지 않음)
+            if r.get("종류") == "바깥벽 대조(평면도)":
+                n_o += 1
+                no = f"대조{n_o}"
+            else:
+                n += 1
+                no = n
+            ws.append([no, r.get("종류"), r.get("파일"), r.get("도곽"), r.get("위치"), r.get("원문"), r.get("부호"), r.get("출처"), r.get("비고")])
             k_ = str(r.get("종류") or "")
             ws.cell(ws.max_row, 2).fill = WARN if k_.startswith(("검색 단서", "미발견")) else OK
         _style_rows(ws)
@@ -559,16 +763,28 @@ def write_report(path, items, plan_counts, plan_notes, est, meta, derived=None, 
                    "연결된 부호는 일람표 '부속 철물' 행의 그 부호 칸에 적힌 것만 적었다(그림 지시선·공통 주기는 옆 부호에 배정하지 않음). "
                    "'검색 단서' 는 SCREEN 글·레이어·블록 이름이라 방충망 근거가 아니다(BIRD SCREEN 은 뺐다). " + (scr.get("scope") or "")])
     if scr and scr.get("codes"):
-        ws = _sheet(wb, "방충망_부호별", ["번호", "부호", "일람표 도곽", "상태", "칸 원문", "같은 칸을 쓰는 부호", "비고"],
-                    [6, 12, 26, 26, 60, 18, 50])
+        qcols = scr.get("qty_cols") or []          # v45: rules '자료추정'.'방충망' 이 켜져 있고 수량을 낸 현장만 칸이 붙는다
+        ws = _sheet(wb, "방충망_부호별", ["번호", "부호", "일람표 도곽", "상태", "칸 원문", "같은 칸을 쓰는 부호", "비고"] + list(qcols),
+                    [6, 12, 26, 26, 60, 18, 50] + (([9, 30, 18, 22, 10, 40, 10, 10] + ([9, 9, 9, 16, 70] if len(qcols) == 15 else []) + [10, 70])[:len(qcols)]))
         for n, r in enumerate(scr["codes"], 1):
-            ws.append([n, r.get("부호"), r.get("도곽"), r.get("상태"), r.get("원문"), r.get("같은 칸"), r.get("비고")])
+            ws.append([n, r.get("부호"), r.get("도곽"), r.get("상태"), r.get("원문"), r.get("같은 칸"), r.get("비고")] + (list(r.get("_qty") or [""] * len(qcols)) if qcols else []))
             st_ = str(r.get("상태") or "")
             ws.cell(ws.max_row, 4).fill = OK if st_.startswith("칸에 표기 있음") else (BAD if st_ == "칸 판독 불가" else WARN)
+            if qcols:
+                jd = str((r.get("_qty") or [""] * len(qcols))[-2] or "")
+                if jd and jd != "대상 아님":
+                    ws.cell(ws.max_row, 7 + len(qcols) - 1).fill = OK if jd == "확정" else (BAD if jd.startswith("빈칸") else WARN)
         _style_rows(ws)
-        ws.append(["※ 일람표 '부속 철물' 행(위아래 가로 괘선)과 그 부호 칸(좌우 세로 괘선) 안의 가로 글을 읽은 결과. "
-                   "'판독한 칸에 방충망 글 없음' 은 칸은 읽었고 방충망 글이 없다는 뜻이다. '제외·불가 문구' 는 같은 칸에 '없음·불가' 같은 말이 있어 "
-                   "방충망을 다는지 반대로 읽힐 수 있는 칸. 열리는 짝 수·수량은 내지 않았다."])
+        if qcols:
+            ws.append(["※ 일람표 '부속 철물' 행의 그 부호 칸 글(공통 주기 현장은 주기)로 방충망 대상을 정하고, 일람표 그림의 열림 표시(꺾인 두 사선)마다 "
+                       "그 짝을 품는 치수(폭·높이)를 읽어 ㎡ = Σ 짝 폭×높이 × 평면도 수량으로 냈다(자료 추정 기준: 단위 ㎡, 열리는 짝 면적, 문 제외). "
+                       "확정 = 칸에 방충망 글·문 부호 아님·그림 외곽 찾음·짝마다 폭과 높이 치수가 짝 경계와 맞음·문짝 아님·평면도 수량 경고 없음이 모두 맞은 것. "
+                       "후보 ㎡ 는 합계와 견적에 넣지 않는다. 열림 표시를 못 찾은 부호는 고정창으로 단정하지 않고 빈칸(미서기일 수 있음). "
+                       + (scr.get("qty_note_tail") or "공통 주기('외부에 면한 개폐창문은 방충망 설치')는 평면도 바깥벽과 대조하지 않아 전부 후보.")])
+        else:
+            ws.append(["※ 일람표 '부속 철물' 행(위아래 가로 괘선)과 그 부호 칸(좌우 세로 괘선) 안의 가로 글을 읽은 결과. "
+                       "'판독한 칸에 방충망 글 없음' 은 칸은 읽었고 방충망 글이 없다는 뜻이다. '제외·불가 문구' 는 같은 칸에 '없음·불가' 같은 말이 있어 "
+                       "방충망을 다는지 반대로 읽힐 수 있는 칸. 열리는 짝 수·수량은 내지 않았다."])
 
     # 3-6. 금속 ④⑤ 근거 (2026-11-30): 사다리·우편함·배연창·난간이 도면 어디에 어떻게 적혀 있는지. 수량·단위는 내지 않는다
     evr = meta.get("_metal_evidence") or None
@@ -587,6 +803,11 @@ def write_report(path, items, plan_counts, plan_notes, est, meta, derived=None, 
                    "'해당 부호 전체 창호 수' 는 창호 결과의 수량이지 배연창 수량이 아니다. 같은 층 다른 도곽의 같은 글은 같은 자리일 수 있어 따로 적었다. "
                    "같은 도곽 안 같은 자리에 겹쳐 쓴 같은 글(원문·방향·글자 크기·자리 일치)은 한 번만 적었다."])
 
+    # 3-7. v65 나: 문일람표 번호와 창호 부호로 두 번 든 문의 대조
+    from .dup_doors import add_sheet, is_void
+    if dup:
+        add_sheet(wb, dup)
+
     # 문 번호 목록(문 일람표)에서 읽은 문을 같은 종류끼리 묶은 표: 재료 · 문 형태 · 크기 · 방화 구분이 같으면 한 줄
     doors = [it for it in items if getattr(it, "layout", "") == "doorlist"]
     if doors:
@@ -598,9 +819,11 @@ def write_report(path, items, plan_counts, plan_notes, est, meta, derived=None, 
             g = groups.setdefault(key, {"qty": 0, "codes": [], "hw": {}, "rooms": {}})
             q = it.qty or 0
             g["qty"] += q
-            g["codes"].append(it.code)
+            g["codes"].append(it.code + ("(중복 제외)" if is_void(it) else ""))      # v65 나: 비운 줄은 수량 0
             hw = d.get("철물", "") or "(없음)"
-            g["hw"][hw] = g["hw"].get(hw, 0) + q
+            g["hw"][hw] = g["hw"].get(hw, 0) + ((it.sched_qty or 0) if is_void(it) else q)      # 철물은 문 번호 줄에서 그대로 세므로 비운 문도 비우기 전 수로(금속물량과 같게)
+            if is_void(it):
+                continue
             room = re.sub(r"^\S*층\s*", "", it.location or "").strip() or "-"
             g["rooms"][room] = g["rooms"].get(room, 0) + q
         ws = _sheet(wb, "문_종류별", ["재료", "문 형태", "W(mm)", "H(mm)", "방화 구분", "수량(계)", "면적(㎡)", "문 번호 수", "철물 SET NO별 수량", "적용실(많은 순)", "문 번호"],
@@ -614,7 +837,8 @@ def write_report(path, items, plan_counts, plan_notes, est, meta, derived=None, 
                        ", ".join(g["codes"][:60]) + (" …" if len(g["codes"]) > 60 else "")])
         _style_rows(ws)
         ws.append(["합계", None, None, None, None, sum(g["qty"] for g in groups.values())])
-        ws.append(["※ 문 일람표의 한 줄 = 문 번호 하나. 수량은 일람표의 층 범위·비고('N개소')로 낸 값이며 평면도에서 다시 세어 검산한 값이 아님."])
+        ws.append(["※ 문 일람표의 한 줄 = 문 번호 하나. 수량은 일람표의 층 범위·비고('N개소')로 낸 값이며 평면도에서 다시 세어 검산한 값이 아님."
+                   + (" '중복 제외' 문은 창호 부호 쪽에서 세므로 수량·면적·적용실에서 빼고, 문 번호 수와 철물 SET 수에는 넣었음." if any(is_void(it) for it in doors) else "")])
 
     # 4. 정보
     ws = wb.create_sheet("정보")
@@ -631,7 +855,7 @@ def write_report(path, items, plan_counts, plan_notes, est, meta, derived=None, 
         head, _ = banner_text(grade, reasons)
         ws0.append([head])
         ws0["A1"].font = Font(name=FONT, bold=True, size=13,
-                              color={"높음": "1F7A1F", "보통": "B36B00", "낮음": "B00020"}[grade])
+                              color={"높음": "1F7A1F", "보통": "B36B00", "낮음": "B00020"}.get(grade, "B00020"))
         LIM = 170
 
         def short(t):
@@ -646,14 +870,16 @@ def write_report(path, items, plan_counts, plan_notes, est, meta, derived=None, 
         title("먼저 볼 것 — 도면 안에서 서로 안 맞거나 상식 범위를 벗어난 것 (견적서 없이 한 검사)")
         if checks:
             for c_ in checks:
-                ws0.append(["▶ " + short(c_)])
+                ws0.append(["▶ " + str(c_)])          # v63 ③2: 자르지 않는다 (잘린 뒤쪽에 큰 창이 있었다)
         else:
             ws0.append(["  없음"])
         ws0.append([""])
         title("신뢰도 이유")
         for r in reasons:
-            ws0.append(["• " + short(r)])
-        diags = [d for d in (meta.get("진단") or "").split(" / ") if d and d != "정상"]
+            ws0.append(["• " + str(r)])
+        # v63 ③2: 메모 안에 ' / ' 가 있어도 토막 나지 않게 원래 목록을 그대로 쓴다 (목록이 없을 때만 합친 글을 가른다)
+        diags = getattr(plan_counts, "diagnosis", None)
+        diags = [d for d in (diags if diags is not None else (meta.get("진단") or "").split(" / ")) if d and d != "정상"]
         # 진단은 종류별로 묶어 한 줄씩만: 부호별로 되풀이되는 줄('AW-1: 일람표에 없고 …')은 개수만 적는다
         groups, singles = {}, []
         for d in diags:
@@ -692,6 +918,8 @@ def write_report(path, items, plan_counts, plan_notes, est, meta, derived=None, 
                 c.font = Font(name=FONT, bold=(c.row == 1))
     ws.column_dimensions["A"].width = 18
     ws.column_dimensions["B"].width = 90
+    from . import wallword
+    wallword.apply(wb)
     try:
         wb.save(path)
     except PermissionError:

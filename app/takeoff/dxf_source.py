@@ -5,6 +5,7 @@
 - 한 파일에 여러 도면이 타일처럼 그려진 경우가 대부분이라, 도곽(테두리) 단위로 나누는
   split_frames()를 제공한다.
 """
+import gc
 import math
 import re
 
@@ -55,7 +56,7 @@ def _clean(s):
     return s.strip()
 
 
-SKIPPED = {"text": 0, "dim": 0, "insert": 0}   # 읽다 실패해 건너뛴 객체 수 (load_dxf가 Sheet.warnings에 기록)
+SKIPPED = {"text": 0, "dim": 0, "insert": 0, "circle": 0, "arc": 0}   # 읽다 실패해 건너뛴 객체 수 (load_dxf가 Sheet.warnings에 기록)
 
 # v26: 좌우 반전 삽입(xscale<0) 안의 2D 개체는 ezdxf virtual_entities() 가 돌려줄 때 돌출 방향(extrusion)이 (0,0,-1)이 되고
 # 좌표(LWPOLYLINE 꼭짓점, TEXT/ATTRIB 삽입점·정렬점, 치수 글자 위치)는 그 개체 자체 좌표계(OCS)로 적혀 있다.
@@ -94,6 +95,15 @@ def _wcs_rotation(o, rot):
     return math.degrees(math.atan2(d[1], d[0]))
 
 
+def _drawing_text(box, value, rotation, h, mirrored=False):
+    # 치수 등 기존 판정의 직각 분류와 기호용 원각을 구별한다.
+    t = Text(*box, value, _angle_from_rotation(rotation), h)
+    t.exact_angle = (-rotation) % 360
+    # 좌우 대칭은 가로축만 뒤집힌다. 실제 180도 회전과 구별해 글자의 위쪽을 보존한다.
+    t.mirrored = mirrored
+    return t
+
+
 def _emit_text(e, out):
     t = e.dxftype()
     try:
@@ -108,9 +118,10 @@ def _emit_text(e, out):
             w = _text_width(s, h) * (e.dxf.get("width", 1) or 1)
             o = _ocs_of(e) if OCS_FIX else None
             if o is not None:
-                out.append(Text(*_bbox_ocs(o, p[0], p[1], w, h, rot, ha, va), s, _angle_from_rotation(_wcs_rotation(o, rot)), h))
+                out.append(_drawing_text(_bbox_ocs(o, p[0], p[1], w, h, rot, ha, va), s, _wcs_rotation(o, rot), h,
+                                         mirrored=e.dxf.extrusion[2] < 0))
                 return
-            out.append(Text(*_bbox(p[0], p[1], w, h, rot, ha, va), s, _angle_from_rotation(rot), h))
+            out.append(_drawing_text(_bbox(p[0], p[1], w, h, rot, ha, va), s, rot, h))
         elif t == "MTEXT":
             raw = e.plain_text() if hasattr(e, "plain_text") else e.text
             lines = [ln.strip() for ln in re.split(r"\n|\\P", raw) if ln.strip()]
@@ -124,17 +135,39 @@ def _emit_text(e, out):
             ha, va = MT_ATTACH.get(e.dxf.get("attachment_point", 1), ("left", "top"))
             x, y = e.dxf.insert[0], e.dxf.insert[1]
             n = len(lines)
+            sign = -1 if e.dxf.get("extrusion", (0, 0, 1))[2] < 0 else 1
             step = h * 1.67
             # 여러 줄 MTEXT는 줄마다 따로 만든다
             top_off = {"top": 0, "middle": (n - 1) * step / 2 + h / 2, "bottom": (n - 1) * step + h}[va]
             c, s_ = math.cos(math.radians(rot)), math.sin(math.radians(rot))
             for i, ln in enumerate(lines):
-                off = top_off - i * step - h   # 줄 기준선까지의 수직 오프셋 (CAD 좌표)
+                off = sign * (top_off - i * step - h)   # 줄 기준선까지의 수직 오프셋 (CAD 좌표)
                 lx = x - s_ * off
                 ly = y + c * off
                 w = _text_width(ln, h)
-                out.append(Text(*_bbox(lx, ly, w, h, rot, ha, "baseline"), _clean(ln),
-                                _angle_from_rotation(rot), h))
+                out.append(_drawing_text(_bbox(lx, ly, w, sign * h, rot, ha, "baseline"),
+                                         _clean(ln), rot, h, mirrored=sign < 0))
+    except Exception:
+        SKIPPED["text"] += 1
+
+
+# v70: 도면 바닥(모형공간)에 그대로 놓인 속성 정의(ATTDEF). 블록을 풀면 남고, CAD 는 그 자리에 꼬리표(tag)를 글자로 보여 준다
+# (창호 부호 원 안의 '9' / 'AD' 를 이렇게만 적은 사무소가 있다). 블록 안의 속성 정의와 외부참조 도면 바닥의 속성 정의는 화면에 보이지 않으므로 읽지 않는다.
+# rules.json '도면장'.'속성정의글자' 로 끈다(sheets67.configure).
+ATTDEF_TEXT = True
+
+
+def _emit_attdef(e, out):
+    try:
+        if e.dxf.get("flags", 0) & 1 or not e.dxf.get("tag", ""):       # 1 = 숨김
+            return
+        from ezdxf.entities import Text as _T
+        kept = {k: e.dxf.get(k) for k in ("insert", "align_point", "halign", "height", "rotation", "width", "extrusion") if e.dxf.hasattr(k)}
+        kept["valign"] = e.dxf.get("valign", 0)
+        n = len(out)
+        _emit_text(_T.new(dxfattribs=dict(kept, text=e.dxf.tag)), out)
+        for t in out[n:]:
+            t.attdef = True
     except Exception:
         SKIPPED["text"] += 1
 
@@ -216,11 +249,35 @@ def _dim_record(e, dims):
 
 CLIPPED = {"n": 0}
 CUR_CLIPS = []
-CLIP_INFO = {}          # DXF 경로 → [{name, screen(x0,y0,x1,y1), block(x0,y0,x1,y1)}]
+CLIP_INFO = {}          # DXF 경로 → [{name, screen(x0,y0,x1,y1), block(x0,y0,x1,y1), turn, shape}]
 # DXF 경로 → 재료분리대 범례를 찾는 데 쓸 글자('재' 기호, '…재료분리대…'). 도곽 사각형 바깥 표제란 띠에 놓인 범례(L현장)는
 # 도곽을 나누면 어느 도곽에도 들지 않으므로 파일 단위로 따로 둔다 (v26, 금속 floor_metal 만 씀)
 SIDE_TEXTS = {}
 SIDE_TXT = re.compile(r"^\s*재\s*$|재료\s*분리대")
+
+
+def _clip_kind(e, M, poly):
+    """v62: 잘라 넣은 블록의 놓인 방향과 잘림 모양(CUR_CLIPS 에 덧붙이는 값. 있던 값은 그대로).
+    turn = 회전·반전·가로세로 다른 배율이 있는가(None 이면 모름), shape = 'rect'(축에 나란한 네모)·'poly'(그 밖)·'inverted'(뒤집힌 잘림)·None(모름)."""
+    turn = shape = None
+    try:
+        u, v = M.transform_direction((1, 0, 0)), M.transform_direction((0, 1, 0))
+        m = max(abs(u[0]), abs(v[1]), 1e-12)
+        turn = not (u[0] > 0 and v[1] > 0 and abs(u[1]) <= 1e-6 * m and abs(v[0]) <= 1e-6 * m and abs(u[0] - v[1]) <= 1e-6 * m)
+    except Exception:
+        pass
+    try:
+        from ezdxf.xclip import XClip
+        if XClip(e).get_block_clipping_path().is_inverted_clip:
+            shape = "inverted"
+        else:
+            xs, ys = [p[0] for p in poly], [p[1] for p in poly]
+            tx, ty = 1e-6 * max(1, max(xs) - min(xs)), 1e-6 * max(1, max(ys) - min(ys))
+            box = len(poly) == 4 and all(min(p[0] - min(xs), max(xs) - p[0]) < tx and min(p[1] - min(ys), max(ys) - p[1]) < ty for p in poly)
+            shape = "rect" if box else "poly"
+    except Exception:
+        pass
+    return {"turn": turn, "shape": shape}
 
 
 def _clip_polygon(e):
@@ -261,7 +318,8 @@ def _clip_polygon(e):
         # 어느 블록의 어느 부분을 어디에 보여 주는지 기록 (같은 그림을 구간별로 잘라 늘어놓은 장을 알아보는 데 쓴다)
         CUR_CLIPS.append({"name": e.dxf.name, "xref": xp, "sx": e.dxf.get("xscale", 1) or 1, "sy": e.dxf.get("yscale", 1) or 1,
                           "screen": (min(p[0] for p in out), min(p[1] for p in out), max(p[0] for p in out), max(p[1] for p in out)),
-                          "block": (min(p[0] for p in blk), min(p[1] for p in blk), max(p[0] for p in blk), max(p[1] for p in blk))})
+                          "block": (min(p[0] for p in blk), min(p[1] for p in blk), max(p[0] for p in blk), max(p[1] for p in blk)),
+                          **_clip_kind(e, M, out)})
         return out
     except Exception:
         return None
@@ -311,14 +369,22 @@ def _apply_clip(poly, texts, segs, rects, dims):
     if is_rect and _SEG_REC is not None:
         # v31 선 레이어 기록 중: 잘린 선도 원래 선의 레이어를 물려받는다 (결과 선 목록은 아래 기존 경로와 같다)
         out = []
+        x0_, y0_, x1_, y1_ = r
         for sg in segs:
+            a, b, d, e = sg
+            if x0_ <= a <= x1_ and x0_ <= d <= x1_ and y0_ <= b <= y1_ and y0_ <= e <= y1_:
+                out.append(sg)                   # v69: 두 끝이 다 안이면 _clip_seg_rect 가 그대로 돌려주는 선
+                continue
             c = _clip_seg_rect(sg, r)
             if c is None:
                 continue
             if c is not sg:
-                L = _SEG_REC.get(sg)
-                if L is not None:
-                    _SEG_REC.setdefault(c, L)
+                if _SEG_REC.__class__ is _SegLog:
+                    _SEG_REC.inherit(c, sg)          # v69: 날것 읽기 중. 되살릴 때 그때의 사전에서 물려받는다
+                else:
+                    L = _SEG_REC.get(sg)
+                    if L is not None:
+                        _SEG_REC.setdefault(c, L)
             out.append(c)
         segs[:] = out
     elif is_rect:
@@ -348,6 +414,7 @@ _BLOCK_EXT = {}
 # 금속 글자 트렌치(floor_metal)만 쓴다. 선 값이 같은 다른 레이어 선이 있으면 먼저 읽은 쪽 레이어가 남는다.
 _SEG_REC = None
 SEG_LAYERS = {}
+WIN_KEEP = None           # v67 (a11): 창 레이어 선을 남기는 함수(rules.json 도면장.층평면도창그림 이 켜져 있을 때 sheets67.configure 가 넣는다)
 SEG_LAYER_TXT = re.compile(r"트[렌랜]치|TRENCH|집\s*수\s*정|SUMP\s*PIT", re.I)     # v32: 집수정 글자가 있는 파일도
 SEG_LAYER_NAME = re.compile(r"SUMP|집\s*수\s*정", re.I)                             # v32: 집수정 이름 레이어가 있는 파일도 (글자 없이 레이어만 있는 평면도)
 
@@ -360,6 +427,7 @@ SEG_LAYER_NAME = re.compile(r"SUMP|집\s*수\s*정", re.I)                      
 # 같은 글이 같은 자리(0.5 단위)에 두 번 모이면 하나만 남긴다(같은 개체의 중복 수집 방지). 다른 자리의 반복 삽입은 따로 남는다.
 _ML_REC = None            # 읽는 중인 파일의 {"items": [...], "fail": n}
 MLEADERS = {}             # DXF 경로 → 위 목록
+SCREEN_TEXTS = {}         # v68: DXF 경로 → 방충망 글 전체(도곽 안팎)
 SCREEN_INFO = {}          # DXF 경로 → {"ml_fail": n, "ml_n": n, "xref_missing": [xref 이름], "layers": [...], "blocks": [...]}
 SCREEN_NAME_RE = re.compile(r"방\s*충\s*망|SCREEN", re.I)
 
@@ -377,6 +445,73 @@ _INS_REC = None
 RAIL_INSERTS = {}
 EVID_INFO = {}
 MLEADERS_ALL = {}
+
+
+# ---- 빗금(HATCH) 옆길 (v64, 2026-12-24): 일람표 그림에서 유리가 아닌 자리를 알아보는 데만 쓴다 ----------------------------
+# texts·segments·rects·dims 는 바꾸지 않는다. 읽는 동안 경계마다 (x0, y0, x1, y1, 레이어, 무늬) 를 따로 모아
+# HATCHES[경로] 에 두고, 일람표 장에만 sheet_hatches(sheet) 로 sheet.hatches 를 붙인다(glass_row.attach 가 부른다).
+# 좌표는 화면좌표 경계 상자. 블록 안 것은 virtual_entities() 가 옮겨 준 좌표, 잘라 넣은(XCLIP) 블록은 가운데가 보이는 범위 안인 것만,
+# xref 는 삽입 변환으로 옮긴다. 무늬 이름은 도면 그대로(한 색 채움은 'SOLID').
+_HATCH_REC = None         # 읽는 중인 파일의 {"items": [...], "fail": n}
+HATCHES = {}              # DXF 경로 → 위와 같은 꼴
+
+
+def _hatch_rec(e, play):
+    try:
+        L = e.dxf.get("layer", "0") or "0"
+        L = play if L == "0" else L
+        pat = "SOLID" if e.dxf.get("solid_fill", 0) else str(e.dxf.get("pattern_name", "") or "")
+        o, zz = _ocs_of(e), (e.dxf.get("elevation", None) or (0, 0, 0))[2]
+        for q in e.paths.paths:
+            if hasattr(q, "vertices"):
+                pts = [(v[0], v[1]) for v in q.vertices]
+            else:
+                pts = []
+                for g in q.edges:
+                    if hasattr(g, "radius"):
+                        pts += [(g.center[0] - g.radius, g.center[1] - g.radius), (g.center[0] + g.radius, g.center[1] + g.radius)]
+                    elif hasattr(g, "major_axis"):
+                        r = math.hypot(g.major_axis[0], g.major_axis[1])
+                        pts += [(g.center[0] - r, g.center[1] - r), (g.center[0] + r, g.center[1] + r)]
+                    elif hasattr(g, "control_points"):
+                        pts += [(v[0], v[1]) for v in (g.control_points or g.fit_points)]
+                    else:
+                        pts += [(g.start[0], g.start[1]), (g.end[0], g.end[1])]
+            if o is not None:
+                pts = [(w[0], w[1]) for w in (o.to_wcs((x, y, zz)) for x, y in pts)]
+            if pts:
+                xs, ys = [v[0] for v in pts], [-v[1] for v in pts]
+                _HATCH_REC["items"].append((min(xs), min(ys), max(xs), max(ys), L, pat))
+    except Exception:
+        _HATCH_REC["fail"] += 1
+
+
+def _merge_hatches(src, ins, base, sx, sy, rot):
+    """xref Sheet 의 빗금 상자(참조 원본 화면좌표)를 삽입 변환으로 옮긴 새 목록(_merge_xref 의 사각형과 같은 방법)."""
+    c, s_ = math.cos(math.radians(rot or 0)), math.sin(math.radians(rot or 0))
+
+    def tf(x, ys):
+        dx, dy = (x - base[0]) * sx, (-ys - base[1]) * sy
+        return ins[0] + dx * c - dy * s_, -(ins[1] + dx * s_ + dy * c)
+    out = []
+    for q in src:
+        pts = [tf(q[0], q[1]), tf(q[2], q[1]), tf(q[2], q[3]), tf(q[0], q[3])]
+        xs, ys = [v[0] for v in pts], [v[1] for v in pts]
+        out.append((min(xs), min(ys), max(xs), max(ys)) + tuple(q[4:]))
+    return out
+
+
+def sheet_hatches(sheet):
+    """일람표 장(도곽) 하나에 sheet.hatches(그 장 범위에 걸친 빗금 상자)와 sheet.hatch_fail(읽다 실패한 수)을 붙인다.
+    그 파일의 빗금을 읽은 적이 없으면(저장해 둔 장, PDF) 아무것도 붙이지 않는다. 이미 붙어 있으면 그대로 둔다."""
+    rec = HATCHES.get(sheet.source)
+    if rec is None or getattr(sheet, "hatches", None) is not None:
+        return getattr(sheet, "hatches", None)
+    x0, y0, x1, y1 = getattr(sheet, "bounds", None) or (0, 0, sheet.width, sheet.height)
+    sheet.hatches = [{"bbox": tuple(q[:4]), "layer": q[4], "pattern": q[5]} for q in rec["items"]
+                     if q[2] >= x0 and q[0] <= x1 and q[3] >= y0 and q[1] <= y1]
+    sheet.hatch_fail = rec["fail"]
+    return sheet.hatches
 
 
 def _ins_rec(e, chain):
@@ -447,17 +582,19 @@ def _merge_ml(src, ins, base, sx, sy, rot, xname):
     return out
 
 
-def _screen_names(doc):
-    """레이어·블록 이름 중 방충망·SCREEN 이 든 것 (검색 단서용)."""
+def _screen_names(doc, odd=None):
+    """레이어·블록 이름 중 방충망·SCREEN 이 든 것 (검색 단서용). 못 읽은 것은 odd 에 적는다(v69: 보관하지 않게)."""
     lay, blk = [], []
     try:
         lay = sorted({L.dxf.name for L in doc.layers if SCREEN_NAME_RE.search(L.dxf.name or "")})
     except Exception:
-        pass
+        if odd is not None:
+            odd.append("screen")
     try:
         blk = sorted({b.name for b in doc.blocks if b.name and not b.name.startswith("*") and SCREEN_NAME_RE.search(b.name)})
     except Exception:
-        pass
+        if odd is not None:
+            odd.append("screen")
     return lay, blk
 
 
@@ -469,7 +606,52 @@ def _seg_rec(e, play, qs):
         for q in qs:
             _SEG_REC.setdefault(q, L)
     except Exception:
-        pass
+        if _SEG_REC.__class__ is _SegLog:
+            _SEG_REC.failed = True                  # v69: 빠진 기록이 있으면 보관하지 않는다
+
+
+class _SegLog:
+    """v69: 파일 하나를 읽는 동안의 선 레이어 기록. 바깥 파일과 xref 가 사전 하나를 setdefault 로 나눠 쓰므로,
+    보관할 때는 사전이 아니라 '처음 붙은 순서'(log)를 남긴다. log 는 선, 값, 선, 값… 한 줄이고 짝은 extend 한 번으로
+    넣는다(중간에 끊겨 짝이 어긋나지 않게). 값이 튜플이면 그 선에서 물려받는다는 뜻. failed = 기록하다 오류."""
+    def __init__(self):
+        self.d, self.log, self.failed = {}, [], False
+
+    def get(self, q):
+        return self.d.get(q)
+
+    def setdefault(self, q, L):
+        try:
+            if q not in self.d:
+                self.log.extend((q, L))
+                self.d[q] = L
+        except BaseException:
+            self.failed = True
+            raise
+
+    def inherit(self, c, sg):
+        try:
+            if c not in self.d:
+                self.log.extend((c, sg))
+                L = self.d.get(sg)
+                if L is not None:
+                    self.d[c] = L
+        except BaseException:
+            self.failed = True
+            raise
+
+
+def _replay_segs(rec, log):
+    """_SegLog 의 기록을 사전 rec 에 처음부터 다시 붙인 것과 같게 한다."""
+    if rec is None:
+        return
+    it = iter(log)
+    for q, v in zip(it, it):
+        if v.__class__ is tuple:
+            v = rec.get(v)
+            if v is None:
+                continue
+        rec.setdefault(q, v)
 
 
 def _metal_layer(name):
@@ -620,7 +802,7 @@ def _clip_layered(poly, lay):
     lay[:] = out
 
 
-def _walk(entities, texts, segs, depth=0, rects=None, dims=None, lay=None, play="0", chain=(), sc=1.0):
+def _walk(entities, texts, segs, depth=0, rects=None, dims=None, lay=None, play="0", chain=(), sc=1.0, circles=None, arcs=None):
     for e in entities:
         t = e.dxftype()
         if lay is not None and t in ("LINE", "LWPOLYLINE", "POLYLINE", "INSERT"):
@@ -637,14 +819,39 @@ def _walk(entities, texts, segs, depth=0, rects=None, dims=None, lay=None, play=
                 LAY_SKIPPED["n"] += 1
         if t == "INSERT" and _INS_REC is not None:
             _ins_rec(e, chain)                     # 금속 근거 옆길: 난간 이름 블록 삽입 자리 (texts·segs 와 무관)
+        if t == "HATCH":
+            if _HATCH_REC is not None:
+                _hatch_rec(e, play)                # v64 빗금 옆길: texts·segs 에는 넣지 않는다(지금까지도 읽지 않던 개체)
+            continue
         if t == "DIMENSION" and dims is not None:
             _dim_record(e, dims)
         if t in ("MULTILEADER", "MLEADER"):
             if _ML_REC is not None:
                 _ml_rec(e, chain)                  # v34 방충망 옆길: texts 에는 넣지 않는다
             continue
+        if t == "CIRCLE" and circles is not None:
+            try:
+                center = e.ocs().to_wcs(e.dxf.center)
+                circle = (center.x, -center.y, e.dxf.radius)
+                if circle[2] <= 0 or not all(map(math.isfinite, circle)):
+                    raise ValueError("원 중심 또는 반지름 오류")
+                circles.append(circle)
+            except Exception:
+                SKIPPED["circle"] += 1
+            continue
+        if t == "ARC" and arcs is not None:
+            # v67 (x_h): 원호는 선(segs)에 넣지 않고 arcs 에만 모은다: (가운데 x, y, 반지름, 시작각, 끝각, 가운데각) 화면 좌표·도
+            try:
+                arc = _arc_record(e)
+                if arc:
+                    arcs.append(arc)
+            except Exception:
+                SKIPPED["arc"] += 1
+            continue
         if t in ("TEXT", "MTEXT", "ATTRIB"):
             _emit_text(e, texts)
+        elif t == "ATTDEF" and depth == 0:
+            _emit_attdef(e, texts)
         elif t == "LINE":
             s, en = e.dxf.start, e.dxf.end
             segs.append((s[0], -s[1], en[0], -en[1]))
@@ -691,7 +898,13 @@ def _walk(entities, texts, segs, depth=0, rects=None, dims=None, lay=None, play=
                     l_ = [] if c_lay is not None else None
                     m0 = len(_ML_REC["items"]) if _ML_REC is not None else 0
                     i0 = len(_INS_REC["items"]) if _INS_REC is not None else 0
-                    _walk(e.virtual_entities(), t_, s_, depth + 1, r_, d_, l_, c_play, c_chain, c_sc)
+                    h0 = len(_HATCH_REC["items"]) if _HATCH_REC is not None else 0
+                    local_circles, local_arcs = [], []
+                    _walk(e.virtual_entities(), t_, s_, depth + 1, r_, d_, l_, c_play, c_chain, c_sc, local_circles, local_arcs)
+                    if arcs is not None:
+                        arcs.extend(q for q in local_arcs if _inside(poly, *q[:2]))
+                    if circles is not None:
+                        circles.extend(q for q in local_circles if _inside(poly, *q[:2]))
                     _apply_clip(poly, t_, s_, r_, d_)
                     _clip_ml(poly, m0)
                     if _INS_REC is not None:
@@ -699,6 +912,8 @@ def _walk(entities, texts, segs, depth=0, rects=None, dims=None, lay=None, play=
                             _INS_REC["items"][i0:] = [m for m in _INS_REC["items"][i0:] if _inside(poly, m["x"], m["y"])]
                         except Exception:
                             _INS_REC["fail"] += 1
+                    if _HATCH_REC is not None:
+                        _HATCH_REC["items"][h0:] = [q for q in _HATCH_REC["items"][h0:] if _inside(poly, (q[0] + q[2]) / 2, (q[1] + q[3]) / 2)]
                     CLIPPED["n"] += 1
                     texts += t_
                     segs += s_
@@ -713,8 +928,12 @@ def _walk(entities, texts, segs, depth=0, rects=None, dims=None, lay=None, play=
                         except Exception:
                             LAY_SKIPPED["n"] += 1
                     continue
+                first = len(texts)
                 _walk(e.virtual_entities(), texts, segs if t == 'INSERT' else [], depth + 1, rects, dims if t == 'INSERT' else None,  # 치수선은 도형에서 제외
-                      c_lay, c_play, c_chain, c_sc)
+                      c_lay, c_play, c_chain, c_sc, circles if t == "INSERT" else None, arcs if t == "INSERT" else None)
+                if t == "DIMENSION":
+                    for label in texts[first:]:
+                        label.dimension = True
             except Exception:
                 SKIPPED["insert"] += 1
 
@@ -735,7 +954,24 @@ def _tolerant_ezdxf():
             if cmd is not None:
                 self._post_init_commands.append(cmd)
     d.Drawing._2nd_loading_stage = _2nd
+    # v70: 도면층 이름에 못 쓰는 글자가 든 도면('지_체?', 글자 깨짐)은 폴리선·블록 끝 표시(SEQEND)를 새로 만들다가 도면 전체가 멈췄다.
+    # 끝 표시에는 그려지는 것이 없으므로 그 도면층만 '0' 으로 만든다(다른 도면은 앞과 같은 길)
+    from ezdxf.entities import subentity as _se, factory as _fa
+    from ezdxf.lldxf.const import DXFValueError
+    first = _se.LinkedEntities.new_seqend
+    def new_seqend(self):
+        try:
+            return first(self)
+        except DXFValueError:
+            end = _fa.create_db_entry("SEQEND", {"layer": "0"}, self.doc) if self.doc else _fa.new("SEQEND", {"layer": "0"})
+            self.link_seqend(end)
+    _se.LinkedEntities.new_seqend = new_seqend
     d.Drawing._takeoff_patched = True
+    try:                                # v69: ezdxf 의 느린 곳 바꿔 끼우기(takeoff/ezfast.py 가 있을 때만)
+        from . import ezfast
+        ezfast.install()
+    except Exception:
+        pass
 
 
 def _ensure_eof(path):
@@ -816,7 +1052,22 @@ def _xref_sheet(xref_path, out_dir):
     return sh
 
 
-def _merge_xref(dst_texts, dst_segs, dst_rects, dst_dims, sh, ins, base, sx, sy, rot):
+def _arc_of(cx, cy, r, pts):
+    """화면 좌표의 (시작점, 가운데점, 끝점) → arcs 한 줄."""
+    return (cx, cy, r) + tuple(math.degrees(math.atan2(y - cy, x - cx)) % 360 for x, y in (pts[0], pts[2], pts[1]))
+
+
+def _arc_record(e):
+    ocs, c, r = e.ocs(), e.dxf.center, float(e.dxf.radius)
+    a0, a1 = float(e.dxf.start_angle), float(e.dxf.end_angle)
+    am = a0 + ((a1 - a0) % 360 or 360) / 2
+    at = lambda a: ocs.to_wcs((c[0] + r * math.cos(math.radians(a)), c[1] + r * math.sin(math.radians(a)), c[2]))
+    w, pts = ocs.to_wcs(c), [(q[0], -q[1]) for q in (at(a0), at(am), at(a1))]
+    out = _arc_of(w[0], -w[1], r, pts)
+    return out if r > 0 and all(map(math.isfinite, out)) else None
+
+
+def _merge_xref(dst_texts, dst_segs, dst_rects, dst_dims, sh, ins, base, sx, sy, rot, circles=None, clip=None, arcs=None):
     """xref Sheet(화면좌표)를 INSERT 변환(삽입점·축척·회전)으로 옮겨 합친다."""
     c, s_ = math.cos(math.radians(rot or 0)), math.sin(math.radians(rot or 0))
     def tf(x, ys):
@@ -826,19 +1077,43 @@ def _merge_xref(dst_texts, dst_segs, dst_rects, dst_dims, sh, ins, base, sx, sy,
         X = ins[0] + dx * c - dy * s_
         Y = ins[1] + dx * s_ + dy * c
         return X, -Y
+    if circles is not None and math.isclose(abs(sx), abs(sy)):
+        for x, y, radius in getattr(sh, "circles", ()):
+            cx, cy = tf(x, y)
+            if not clip or _inside(clip, cx, cy):
+                circles.append((cx, cy, radius * abs(sx)))
+    if arcs is not None and math.isclose(abs(sx), abs(sy)):
+        for x, y, radius, a0, a1, am in getattr(sh, "arcs", ()):
+            cx, cy = tf(x, y)
+            if clip and not _inside(clip, cx, cy):
+                continue
+            pts = [tf(x + radius * math.cos(math.radians(a)), y + radius * math.sin(math.radians(a))) for a in (a0, am, a1)]
+            arcs.append(_arc_of(cx, cy, radius * abs(sx), pts))
     for t in sh.texts:
         pts = [tf(t.x0, t.y0), tf(t.x1, t.y0), tf(t.x1, t.y1), tf(t.x0, t.y1)]
         xs, ys = [p[0] for p in pts], [p[1] for p in pts]
         nt = Text(min(xs), min(ys), max(xs), max(ys), t.text, t.angle, t.size * abs(sx))
+        a = math.radians(getattr(t, "exact_angle", t.angle))
+        nt.exact_angle = (math.degrees(math.atan2(sy * math.sin(a), sx * math.cos(a))) - rot) % 360
+        nt.mirrored = getattr(t, "mirrored", False) != (sx * sy < 0)
+        nt.exact_size = getattr(t, "exact_size", t.size) * math.hypot(sx * math.sin(a), sy * math.cos(a))
+        nt.dimension = getattr(t, "dimension", False)
         nt.xref = True
         dst_texts.append(nt)
-    for a0, b0, a1, b1 in sh.segments:
-        X0, Y0 = tf(a0, b0); X1, Y1 = tf(a1, b1)
-        dst_segs.append((X0, Y0, X1, Y1))
-        if _SEG_REC is not None:
-            L = (getattr(sh, "seg_layer_of", None) or {}).get((a0, b0, a1, b1))
+    # v69: 선은 수백만 개라 tf 를 부르지 않고 같은 식(계산 순서 그대로)을 펼쳐 쓴다
+    ix, iy, bx, by = ins[0], ins[1], base[0], base[1]
+    layer_of = None if _SEG_REC is None else (getattr(sh, "seg_layer_of", None) or {}).get
+    add = dst_segs.append
+    for sg in sh.segments:
+        a0, b0, a1, b1 = sg
+        dx, dy = (a0 - bx) * sx, (-b0 - by) * sy
+        ex, ey = (a1 - bx) * sx, (-b1 - by) * sy
+        q = (ix + dx * c - dy * s_, -(iy + dx * s_ + dy * c), ix + ex * c - ey * s_, -(iy + ex * s_ + ey * c))
+        add(q)
+        if layer_of is not None:
+            L = layer_of(sg)
             if L is not None:
-                _SEG_REC.setdefault(dst_segs[-1], L)
+                _SEG_REC.setdefault(q, L)
     for r in getattr(sh, "rects", []):
         pts = [tf(r[0], r[1]), tf(r[2], r[1]), tf(r[2], r[3]), tf(r[0], r[3])]
         xs, ys = [p[0] for p in pts], [p[1] for p in pts]
@@ -893,40 +1168,136 @@ def load_dxf(path, _xref_depth=0):
                 SEG_LAYERS[sh.source] = (sh.segments, [rec.get(q) for q in sh.segments])
         except Exception:
             pass
+        try:
+            # v67 (a11): 창 레이어 선만 따로 남긴다(takeoff/planwin67.keep). 스위치가 꺼져 있으면 WIN_KEEP 이 None
+            if _xref_depth == 0 and WIN_KEEP is not None:
+                WIN_KEEP(sh, rec)
+        except Exception:
+            pass
+        try:                              # v68 P3: 창 레이어 선(takeoff/dupsize.keep)
+            if _xref_depth == 0:
+                from . import dupsize as _dup
+                _dup.keep(sh, rec)
+        except Exception:
+            pass
         return sh
     finally:
         if own:
             _SEG_REC = None
 
 
-def _load_dxf(path, _xref_depth=0):
-    import ezdxf, os
+def _xref_inserts(doc):
+    """v69: 모형공간의 xref 삽입을 도면에서 미리 읽어 둔다(파일 하나만 보고 정해지는 값). 오류는 그 자리의 글로 남겨
+    _load_dxf 가 예전과 같은 자리에서 다시 낸다."""
+    out = []
+    for e in doc.modelspace():
+        if e.dxftype() != "INSERT":
+            continue
+        try:
+            blk = doc.blocks.get(e.dxf.name)
+            if blk is None or not blk.block.is_xref:
+                continue
+            x = {"name": e.dxf.name, "xp": blk.block.dxf.get("xref_path", "") or e.dxf.name}
+        except Exception as ex:
+            out.append({"name": getattr(e.dxf, "name", "?"), "err0": str(ex)})
+            continue
+        try:
+            x["ins"] = (e.dxf.insert[0], e.dxf.insert[1])
+            x["base"] = (blk.block.dxf.base_point[0], blk.block.dxf.base_point[1])
+            m = len(CUR_CLIPS)
+            x["poly"] = _clip_polygon(e)
+            x["clips"] = CUR_CLIPS[m:]
+            del CUR_CLIPS[m:]
+            x["sx"], x["sy"], x["rot"] = e.dxf.xscale, e.dxf.yscale, e.dxf.rotation
+        except Exception as ex:
+            x["err1"] = str(ex)
+        out.append(x)
+    return out
+
+
+def _read_raw(path):
+    """v69 (가) 날것 읽기: 파일 하나의 내용만으로 정해지는 것. 전역에는 아무것도 남기지 않고 모두 돌려준다
+    (readstore 가 보관했다가 다시 쓴다). xref 를 찾아 합치고 Sheet 를 만드는 것은 _load_dxf."""
+    global _ML_REC, _INS_REC, _HATCH_REC, _SEG_REC
+    import ezdxf
     from ezdxf import recover
-    _tolerant_ezdxf()
-    path = _ensure_eof(path)
+    odd = []                             # 이상하게 읽힌 까닭. 하나라도 있으면 readstore 가 보관하지 않는다
     try:
         doc, _ = recover.readfile(path)
     except Exception:
         doc = ezdxf.readfile(path)
+        odd.append("recover")
     texts, segs, rects, dims = [], [], [], []
     layered = []
     for k_ in SKIPPED:
         SKIPPED[k_] = 0
     LAY_SKIPPED["n"] = 0
-    if _xref_depth == 0:
-        del CUR_CLIPS[:]
-    global _ML_REC, _INS_REC
+    _BLOCK_EXT.clear()                  # 열쇠가 id(doc) 라 앞 파일 것이 남으면 안 된다
+    c0, n0 = len(CUR_CLIPS), CLIPPED["n"]
     _ml_prev, _ML_REC = _ML_REC, {"items": [], "fail": 0}
+    _hatch_prev, _HATCH_REC = _HATCH_REC, {"items": [], "fail": 0}
     _ins_prev, _INS_REC = _INS_REC, {"items": [], "fail": 0}
+    real, _SEG_REC = _SEG_REC, _SegLog()
+    log = _SEG_REC
+    ok = False
     try:
-        _walk(doc.modelspace(), texts, segs, 0, rects, dims, layered)
-        ml = _ML_REC
-        insr = _INS_REC
-        ml_own = list(ml["items"])               # 금속 근거 옆길: 묶기 전 원목록(이 파일 자신의 것)
+        circles, arcs = [], []
+        _walk(doc.modelspace(), texts, segs, 0, rects, dims, layered, circles=circles, arcs=arcs)
+        ml, insr, hatch = _ML_REC, _INS_REC, _HATCH_REC
+        ok = True
     finally:
+        _HATCH_REC = _hatch_prev
         _ML_REC = _ml_prev
         _INS_REC = _ins_prev
+        _SEG_REC = real
+        if not ok:                       # 읽다 실패하면 예전처럼 그때까지의 선 레이어가 남는다
+            _replay_segs(real, log.log)
+    clips = CUR_CLIPS[c0:]
+    del CUR_CLIPS[c0:]
+    clipped, CLIPPED["n"] = CLIPPED["n"] - n0, n0
+    raw = {"texts": texts, "segs": segs, "rects": rects, "dims": dims, "layered": layered, "circles": circles, "arcs": arcs,
+           "ml": ml, "insr": insr, "hatch": hatch, "seg_log": log.log, "odd": odd,
+           "skipped": SKIPPED.copy(), "lay_skip": LAY_SKIPPED["n"], "clips": clips, "clipped": clipped}
+    raw["xrefs"] = _xref_inserts(doc)
+    if any("err0" in x or "err1" in x for x in raw["xrefs"]):
+        odd.append("xref")
+    if log.failed:
+        odd.append("seg")
+    raw["screen"] = _screen_names(doc, odd)
+    try:
+        raw["rail_defs"] = sorted({b.name for b in doc.blocks if b.name and not b.name.startswith("*")
+                                   and RAIL_BLOCK_RE.search(b.name) and not b.block.is_xref})
+    except Exception:
+        raw["rail_defs"] = []
+        odd.append("rail_defs")
+    return raw
+
+
+def _load_dxf(path, _xref_depth=0):
+    import os
+    _tolerant_ezdxf()
+    path = _ensure_eof(path)
+    if _xref_depth == 0:
+        del CUR_CLIPS[:]
+    try:
+        from . import readstore
+        read = readstore.read
+    except Exception:
+        read = None
+    raw = read(path, _read_raw) if read else _read_raw(path)
+    texts, segs, rects, dims = raw["texts"], raw["segs"], raw["rects"], raw["dims"]
+    if _xref_depth or not ATTDEF_TEXT:
+        texts = [t for t in texts if not getattr(t, "attdef", False)]
+    layered, circles, arcs = raw["layered"], raw["circles"], raw["arcs"]
+    SKIPPED.update(raw["skipped"])
+    LAY_SKIPPED["n"] = raw["lay_skip"]
+    CLIPPED["n"] += raw["clipped"]
+    CUR_CLIPS.extend(raw["clips"])
+    _replay_segs(_SEG_REC, raw["seg_log"])
+    ml, insr, hatch = raw["ml"], raw["insr"], raw["hatch"]
+    ml_own = list(ml["items"])               # 금속 근거 옆길: 묶기 전 원목록(이 파일 자신의 것)
     lay_skip = LAY_SKIPPED["n"]
+    skipped = SKIPPED.copy()  # 외부참조 파일을 열면 전역 집계가 다시 시작된다.
     xref_missing = []
     # 외부참조(xref): 블록 정의가 비어 있고 xref 경로가 있으면 현장 폴더에서 그 파일을 찾아 삽입 위치에 합친다
     xref_notes = []
@@ -936,35 +1307,39 @@ def _load_dxf(path, _xref_depth=0):
     seg_src = []          # v38 옆길: [(시작, 끝, 출처)] — 외부참조 삽입마다 segs 에 붙은 구간
     xref_ins_no = 0
     if _xref_depth == 0 and XREF_DIRS:
-        for e in doc.modelspace():
-            if e.dxftype() != "INSERT":
-                continue
+        for x in raw["xrefs"]:
             try:
-                blk = doc.blocks.get(e.dxf.name)
-                if blk is None or not blk.block.is_xref:
-                    continue
-                xp = blk.block.dxf.get("xref_path", "") or e.dxf.name
+                name = x["name"]
+                if "err0" in x:
+                    raise ValueError(x["err0"])
+                xp = x["xp"]
                 sh = _xref_sheet(xp, os.path.join(os.path.dirname(path), "_xref"))
                 if sh is None:
-                    xref_notes.append(f"xref '{e.dxf.name}' 파일을 찾지 못함 → 그 부분은 비어 있음")
-                    xref_missing.append(e.dxf.name)
+                    xref_notes.append(f"xref '{name}' 파일을 찾지 못함 → 그 부분은 비어 있음")
+                    xref_missing.append(name)
                     continue
-                ins = (e.dxf.insert[0], e.dxf.insert[1])
-                base = (blk.block.dxf.base_point[0], blk.block.dxf.base_point[1])
-                poly = _clip_polygon(e)
+                if "err1" in x:
+                    raise ValueError(x["err1"])
+                ins, base, poly = x["ins"], x["base"], x["poly"]
+                CUR_CLIPS.extend(x["clips"])
+                xsx, xsy, xrot = x["sx"] or 1.0, x["sy"] or 1.0, x["rot"] or 0.0
                 xref_ins_no += 1
                 n_t0_, n_r0_, n_s0_ = len(texts), len(rects), len(segs)
+                gc_on = gc.isenabled()           # v69: 새 튜플 수백만 개를 만드는 동안 순환 참조 검사를 쉰다(결과와 무관)
+                gc.disable()
                 if poly:
                     # 잘라서(XCLIP) 넣은 xref: 보이는 범위만 합친다
                     t_, s_, r_, d_ = [], [], [], []
-                    _merge_xref(t_, s_, r_, d_, sh, ins, base, e.dxf.xscale or 1.0, e.dxf.yscale or 1.0, e.dxf.rotation or 0.0)
+                    _merge_xref(t_, s_, r_, d_, sh, ins, base, xsx, xsy, xrot, circles, poly, arcs=arcs)
                     _apply_clip(poly, t_, s_, r_, d_)
                     texts += t_; segs += s_; rects += r_; dims += d_
                     CLIPPED["n"] += 1
                 else:
-                    _merge_xref(texts, segs, rects, dims, sh, ins, base, e.dxf.xscale or 1.0, e.dxf.yscale or 1.0, e.dxf.rotation or 0.0)
+                    _merge_xref(texts, segs, rects, dims, sh, ins, base, xsx, xsy, xrot, circles, arcs=arcs)
+                if gc_on:
+                    gc.enable()
                 # v37 옆길: 이번 삽입으로 붙은 사각형·글자에 출처 표시 (도곽 보충에서 같은 양식인지 볼 때 씀)
-                src_ = (e.dxf.name, xref_ins_no)
+                src_ = (name, xref_ins_no)
                 if len(rect_src) == n_r0_:
                     rect_src += [src_] * (len(rects) - n_r0_)
                 if len(segs) > n_s0_:
@@ -974,7 +1349,7 @@ def _load_dxf(path, _xref_depth=0):
                 # 금속 옆길: 캐시된 xref Sheet 의 layered 는 참조 원본 좌표 그대로 두고, 삽입마다 복사해서 옮긴다
                 try:
                     if getattr(sh, "layered", None):
-                        l_ = _merge_layered(sh.layered, ins, base, e.dxf.xscale or 1.0, e.dxf.yscale or 1.0, e.dxf.rotation or 0.0, e.dxf.name)
+                        l_ = _merge_layered(sh.layered, ins, base, xsx, xsy, xrot, name)
                         if poly:
                             _clip_layered(poly, l_)
                         layered += l_
@@ -983,37 +1358,45 @@ def _load_dxf(path, _xref_depth=0):
                 # v34 방충망 옆길: xref 의 MULTILEADER 도 삽입마다 옮긴다 (잘라 넣었으면 보이는 범위만)
                 try:
                     if getattr(sh, "mleaders", None):
-                        m_ = _merge_ml(sh.mleaders, ins, base, e.dxf.xscale or 1.0, e.dxf.yscale or 1.0, e.dxf.rotation or 0.0, e.dxf.name)
+                        m_ = _merge_ml(sh.mleaders, ins, base, xsx, xsy, xrot, name)
                         if poly:
                             m_ = [m for m in m_ if _inside(poly, m["x"], m["y"])]
                         ml["items"] += m_
                     ml["fail"] += getattr(sh, "mleader_fail", 0)
                     for nm_ in getattr(sh, "screen_layers", []):
-                        ml.setdefault("x_layers", set()).add(f"{e.dxf.name}: {nm_}")
+                        ml.setdefault("x_layers", set()).add(f"{name}: {nm_}")
                     for nm_ in getattr(sh, "screen_blocks", []):
-                        ml.setdefault("x_blocks", set()).add(f"{e.dxf.name}: {nm_}")
+                        ml.setdefault("x_blocks", set()).add(f"{name}: {nm_}")
                 except Exception:
                     ml["fail"] += 1
                 # 금속 근거 옆길: xref 의 MULTILEADER 원목록과 난간 블록 삽입 자리도 삽입마다 옮긴다
                 try:
                     if getattr(sh, "mleaders_all", None):
-                        m_ = _merge_ml(sh.mleaders_all, ins, base, e.dxf.xscale or 1.0, e.dxf.yscale or 1.0, e.dxf.rotation or 0.0, e.dxf.name)
+                        m_ = _merge_ml(sh.mleaders_all, ins, base, xsx, xsy, xrot, name)
                         if poly:
                             m_ = [m for m in m_ if _inside(poly, m["x"], m["y"])]
                         ml.setdefault("all_x", []).extend(m_)
                     if getattr(sh, "rail_inserts", None):
                         r_ = _merge_ml([dict(r, text=r["name"], ends=[]) for r in sh.rail_inserts], ins, base,
-                                       e.dxf.xscale or 1.0, e.dxf.yscale or 1.0, e.dxf.rotation or 0.0, e.dxf.name)
+                                       xsx, xsy, xrot, name)
                         if poly:
                             r_ = [m for m in r_ if _inside(poly, m["x"], m["y"])]
                         insr["items"] += [{k: v for k, v in m.items() if k not in ("text", "ends")} for m in r_]
                     for nm_ in getattr(sh, "rail_block_defs", []):
-                        insr.setdefault("x_defs", set()).add(f"{e.dxf.name}: {nm_}")
+                        insr.setdefault("x_defs", set()).add(f"{name}: {nm_}")
                 except Exception:
                     insr["fail"] += 1
-                xref_notes.append(f"xref '{e.dxf.name}' ← {os.path.basename(getattr(sh, 'xref_file', ''))} 합침")
+                # v64 빗금 옆길: xref 의 빗금 상자도 삽입마다 옮긴다
+                try:
+                    q_ = _merge_hatches(getattr(sh, "hatches_all", None) or [], ins, base, xsx, xsy, xrot)
+                    hatch["items"] += [q for q in q_ if not poly or _inside(poly, (q[0] + q[2]) / 2, (q[1] + q[3]) / 2)]
+                    hatch["fail"] += getattr(sh, "hatch_fail", 0)
+                except Exception:
+                    hatch["fail"] += 1
+                xref_notes.append(f"xref '{name}' ← {os.path.basename(getattr(sh, 'xref_file', ''))} 합침")
             except Exception as ex:
-                xref_notes.append(f"xref '{getattr(e.dxf, 'name', '?')}' 처리 실패: {ex}")
+                gc.enable()
+                xref_notes.append(f"xref '{x.get('name', '?')}' 처리 실패: {ex}")
     if texts:
         x0 = min(t.x0 for t in texts); y0 = min(t.y0 for t in texts)
         x1 = max(t.x1 for t in texts); y1 = max(t.y1 for t in texts)
@@ -1021,9 +1404,15 @@ def _load_dxf(path, _xref_depth=0):
         x0 = y0 = 0; x1 = y1 = 1
     sh = Sheet(source=path, index=1, width=x1 - x0, height=y1 - y0, texts=texts, segments=segs)
     sh.bounds = (x0, y0, x1, y1)
+    sh.circles = circles
+    sh.arcs = arcs
     sh.rects = rects
     sh.dims = dims
     sh.native_n_segs = native_n_segs
+    if _xref_depth == 0:
+        HATCHES[path] = hatch                     # v64: 장(도곽)에는 sheet_hatches 로 일람표 장에만 붙인다
+    else:
+        sh.hatches_all, sh.hatch_fail = hatch["items"], hatch["fail"]
     if _xref_depth == 0:
         CLIP_INFO[path] = list(CUR_CLIPS)
         sh.clips = list(CUR_CLIPS)
@@ -1039,11 +1428,12 @@ def _load_dxf(path, _xref_depth=0):
             if k_ not in seen_:
                 seen_.add(k_)
                 uniq_.append(m)
-        s_lay, s_blk = _screen_names(doc)
+        s_lay, s_blk = raw["screen"]
         sh.mleaders, sh.mleader_fail = uniq_, ml["fail"]
         sh.screen_layers, sh.screen_blocks = s_lay, s_blk
         if _xref_depth == 0:
             MLEADERS[path] = uniq_
+            SCREEN_TEXTS[path] = [t for t in sh.texts if SCREEN_NAME_RE.search(t.text or "")]   # v68: 도곽 밖 주기(screen_note68)
             SCREEN_INFO[path] = {"ml_n": len(uniq_), "ml_fail": ml["fail"], "xref_missing": sorted(set(xref_missing)),
                                  "layers": s_lay + sorted(ml.get("x_layers", ())), "blocks": s_blk + sorted(ml.get("x_blocks", ()))}
     except Exception:
@@ -1053,11 +1443,7 @@ def _load_dxf(path, _xref_depth=0):
     try:
         sh.mleaders_all = ml_own + list(ml.get("all_x", []))
         sh.rail_inserts = list(insr["items"])
-        try:
-            sh.rail_block_defs = sorted({b.name for b in doc.blocks if b.name and not b.name.startswith("*")
-                                         and RAIL_BLOCK_RE.search(b.name) and not b.block.is_xref})
-        except Exception:
-            sh.rail_block_defs = []
+        sh.rail_block_defs = raw["rail_defs"]
         if _xref_depth == 0:
             MLEADERS_ALL[path] = sh.mleaders_all
             RAIL_INSERTS[path] = sh.rail_inserts
@@ -1071,7 +1457,10 @@ def _load_dxf(path, _xref_depth=0):
     sh.seg_src = seg_src
     sh.layered = layered
     sh.layered_skipped = lay_skip
-    sh.warnings =[f"읽기 실패로 건너뜀: 글자 {SKIPPED['text']}, 치수 {SKIPPED['dim']}, 블록 {SKIPPED['insert']}"] \
-        if any(SKIPPED.values()) else []
+    sh.warnings = []
+    if any(skipped[k] for k in ("text", "dim", "insert")):
+        sh.warnings.append(f"읽기 실패로 건너뜀: 글자 {skipped['text']}, 치수 {skipped['dim']}, 블록 {skipped['insert']}")
+    if skipped["circle"]:
+        sh.warnings.append(f"손상된 원 {skipped['circle']}개를 건너뜀 — 기호 테두리 확인 필요")
     sh.warnings += sorted(set(xref_notes))
     return sh

@@ -1,4 +1,5 @@
 """표 테두리 선으로 일람표 칸(입면도 영역)을 찾는다."""
+from bisect import bisect_left, bisect_right
 
 
 class Lines:
@@ -11,12 +12,23 @@ class Lines:
             elif abs(y0 - y1) <= tol and abs(x0 - x1) > tol:
                 self.h.append(((y0 + y1) / 2, min(x0, x1), max(x0, x1)))
 
+    def _near(self, name, lo, hi):
+        """선 목록(v·h)에서 자리가 lo~hi 인 것만, 자리 순으로. 선이 수십만 개인 장에서 물을 때마다 전부 훑지 않으려고 한 번 줄 세워 둔다.
+        목록을 다른 것으로 바꾸거나 길이가 달라지면 다시 줄 세운다."""
+        src = getattr(self, name)
+        got = self.__dict__.get("_ix_" + name)
+        if got is None or got[0] is not src or got[1] != len(src):
+            rows = sorted(q for q in src if q[0] == q[0])
+            got = (src, len(src), rows, [q[0] for q in rows])
+            self.__dict__["_ix_" + name] = got
+        return got[2][bisect_left(got[3], lo):bisect_right(got[3], hi)] if lo <= hi else []
+
     def v_at(self, y, x_from, x_to):
         """y를 지나는 세로선들의 x (x_from~x_to 사이)."""
-        return sorted(x for x, a, b in self.v if a - self.tol <= y <= b + self.tol and x_from <= x <= x_to)
+        return [x for x, a, b in self._near("v", x_from, x_to) if a - self.tol <= y <= b + self.tol]
 
     def has_v(self, x, y):
-        return any(abs(vx - x) <= self.tol * 2 and a - self.tol <= y <= b + self.tol for vx, a, b in self.v)
+        return any(abs(vx - x) <= self.tol * 2 and a - self.tol <= y <= b + self.tol for vx, a, b in self._near("v", x - self.tol * 3, x + self.tol * 3))
 
     def h_full(self, left, right, y_from, y_to, cover=0.9, touch=False):
         """[left,right] 폭의 cover 이상을 덮는 가로선의 y 목록.
@@ -25,8 +37,8 @@ class Lines:
         out = []
         W = right - left
         spans = {}
-        for y, a, b in self.h:
-            if y_from <= y <= y_to and b > left and a < right:
+        for y, a, b in self._near("h", y_from, y_to):
+            if b > left and a < right:
                 key = round(y / (self.tol * 2))
                 spans.setdefault(key, []).append((max(a, left), min(b, right), y))
         for key, lst in spans.items():
@@ -52,8 +64,8 @@ class Lines:
         best = 0.0
         L = max(y1 - y0, 1e-9)
         cols = {}
-        for x, a, b in self.v:
-            if x_lo <= x <= x_hi and b > y0 and a < y1:
+        for x, a, b in self._near("v", x_lo, x_hi):
+            if b > y0 and a < y1:
                 cols.setdefault(round(x / (self.tol * 2)), []).append((max(a, y0), min(b, y1)))
         for lst in cols.values():
             lst.sort()
@@ -75,12 +87,12 @@ def column_bounds(lines, tag_box, probe_y, x_min, x_max):
     """태그 줄에서 보이는 세로선 중, 입면도 영역(probe_y)까지 이어지는 가장 가까운 좌/우 선."""
     tx0, ty0, tx1, ty1 = tag_box
     cy = (ty0 + ty1) / 2
-    xs = lines.v_at(cy, x_min, x_max)
-    left = [x for x in xs if x <= tx0 + lines.tol and lines.has_v(x, probe_y)]
-    right = [x for x in xs if x >= tx1 - lines.tol and lines.has_v(x, probe_y)]
-    if not left or not right:
+    xs = sorted(set(lines.v_at(cy, x_min, x_max)))
+    left = next((x for x in reversed(xs) if x <= tx0 + lines.tol and lines.has_v(x, probe_y)), None)      # 가까운 것부터 본다
+    right = next((x for x in xs if x >= tx1 - lines.tol and lines.has_v(x, probe_y)), None)
+    if left is None or right is None:
         return None
-    return max(left), min(right)
+    return left, right
 
 
 def shape_cell(lines, tag_box, direction, text_h, x_min, x_max, y_min, y_max):

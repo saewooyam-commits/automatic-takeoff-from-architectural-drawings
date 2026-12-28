@@ -3,6 +3,7 @@
 도곽 후보: 가로세로비 1.25~1.65의 사각형(A판 비율) 중 충분히 큰 것.
 겉테두리/안테두리가 겹치면 안쪽을, 여러 도곽을 감싸는 초대형 사각형은 버린다.
 """
+import copy
 import re
 import statistics
 from bisect import bisect_left, bisect_right
@@ -88,10 +89,22 @@ def _rects_from_lines(sheet, th):
 
 
 def _overlap_frac(a, b):
-    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
-    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
-    inter = ix * iy
-    return inter / max(min((a[2] - a[0]) * (a[3] - a[1]), (b[2] - b[0]) * (b[3] - b[1])), 1e-9)
+    # 수백만 번 불린다: min/max 를 비교문으로 풀어 썼다(값은 같다)
+    a0, a1, a2, a3 = a[0], a[1], a[2], a[3]      # 4칸보다 긴 묶음도 앞 네 칸만
+    b0, b1, b2, b3 = b[0], b[1], b[2], b[3]
+    ix = (b2 if b2 < a2 else a2) - (b0 if b0 > a0 else a0)
+    if not ix > 0.0:
+        ix = 0.0
+    iy = (b3 if b3 < a3 else a3) - (b1 if b1 > a1 else a1)
+    if not iy > 0.0:
+        iy = 0.0
+    p = (a2 - a0) * (a3 - a1)
+    q = (b2 - b0) * (b3 - b1)
+    if q < p:
+        p = q
+    if 1e-9 > p:
+        p = 1e-9
+    return ix * iy / p
 
 
 def _label_points(sheet, th):
@@ -124,16 +137,22 @@ def _is_container(r, allc, lab_pts, th, geometric=True):
     if len(inside) < 2:
         return False
     # 서로 겹치지 않는 안쪽 후보 묶음 중 면적 합이 가장 큰 것 (첫 후보를 바꿔 가며 큰 순서로 채움)
-    best = 0.0
+    need = 0.85 * _area(r)
+    if need > 0 and sum([_area(q) for q in inside]) < need * (1 - 1e-9):     # 다 더해도 모자라면 어떤 묶음도 못 미친다
+        return False
     inside.sort(key=lambda q: -_area(q))
     for first in inside[:40]:
         disjoint = [first]
         for q in inside:
-            if q is not first and all(_overlap_frac(q, d) < 0.05 for d in disjoint):
-                disjoint.append(q)
-        if len(disjoint) >= 2:
-            best = max(best, sum(_area(q) for q in disjoint))
-    return best >= 0.85 * _area(r)
+            if q is not first:
+                for d in disjoint:
+                    if not _overlap_frac(q, d) < 0.05:
+                        break
+                else:
+                    disjoint.append(q)
+        if len(disjoint) >= 2 and sum(_area(q) for q in disjoint) >= need:
+            return True                                                      # 하나라도 넘으면 가장 큰 것도 넘는다
+    return 0.0 >= need
 
 
 def _covered_by(r, q):
@@ -153,13 +172,56 @@ def _text_count(sheet, r):
     return sum(1 for _, i in xs[lo:hi] if r[1] <= sheet.texts[i].cy <= r[3])
 
 
+PICTURE_BOX_FIX = True           # v67 (a1) 그림 둘레 네모를 도곽으로 잡지 않기 (rules.json '도면장'.'그림둘레네모', 끄면 v66 과 같음)
+FORM_GRID = True                 # v68 b1 (rules.json '도면장'.'일람표칸네모', 끄면 앞 버전)
+PICTURE_BOX_MAX = 0.5            # 그림 둘레 네모로 볼 안쪽 네모의 면적 상한(바깥 도곽 대비). 이보다 크면 '그림 영역 + 바깥 표제란 띠' 양식이라 손대지 않는다
+
+
+def _picture_boxes(sheet, th, r, inner, poly=None):
+    """v67 (a1): 도곽 후보 r 안의 큰 네모(inner) 가운데 '그림 둘레 네모'인 것.
+    조건(모두): r 안에 표제란 라벨(도면명/DRAWING TITLE)이 있다 · 그 네모 안에는 라벨이 하나도 없다 ·
+    r 의 라벨이 모두 그 네모 밖에 있다 · 네모 면적이 r 의 절반 이하(V현장 옥탑1층 창호평면도: 평면 둘레 네모 26.8%).
+    라벨이 없는 양식, 그림 영역이 도곽의 대부분인 양식(표제란 띠가 바깥)은 해당하지 않아 앞 버전과 같다."""
+    labs = [t for t in sheet.texts if TITLE_LABEL.search(t.text) and len(t.text) <= 40]
+    in_r = [t for t in labs if r[0] <= t.cx <= r[2] and r[1] <= t.cy <= r[3]]
+    if poly is not None:
+        # r 안의 다른 도곽 후보(안쪽 큰 네모가 아닌 것) 속에 든 라벨은 그 후보의 표제란이지 r 의 것이 아니다
+        sub = [o for o in poly if o is not r and o not in inner and _contains(r, o, th * 0.1)]
+        in_r = [t for t in in_r if not any(o[0] <= t.cx <= o[2] and o[1] <= t.cy <= o[3] for o in sub)]
+    if not in_r:
+        return []
+    out = []
+    for o in inner:
+        if _area(o) > PICTURE_BOX_MAX * _area(r):
+            continue
+        if any(o[0] <= t.cx <= o[2] and o[1] <= t.cy <= o[3] for t in labs):
+            continue
+        out.append(o)
+    if poly is not None and len(out) >= 2:
+        return []                                         # 큰 네모가 둘 이상 나란하면 저마다 도면 한 장일 수 있다 → 앞 버전대로 둔다
+    return out
+
+
 def _poly_frames(sheet, th, poly):
     """닫힌 사각형(폴리라인) 도곽: 예전 규칙 그대로 — 겹겹이면 안쪽(25% 넘는 안쪽 사각형이 없는 것)을 쓴다"""
     keep = []
+    boxes = set()
     for r in poly:
         inner = [o for o in poly if o is not r and _contains(r, o, th * 0.1) and _area(o) > 0.25 * _area(r)]
+        if inner and PICTURE_BOX_FIX:
+            # v67 (a1): 안쪽 네모에 표제란 라벨이 없고 바깥에만 있으면 안쪽은 그림 둘레 네모다(_picture_boxes)
+            pb = _picture_boxes(sheet, th, r, inner, poly)
+            if pb:
+                boxes.update(pb)
+                inner = [o for o in inner if o not in pb]
         if not inner:
             keep.append(r)
+    if boxes:
+        kept_ = [r for r in keep if r not in boxes]
+        gone = [o for o in keep if o in boxes and any(_contains(r, o, th * 0.1) for r in kept_)]
+        if gone:
+            keep = [r for r in keep if r not in gone]
+            sheet._picture_boxes = gone
     # 도곽은 서로 비스듬히 겹치지 않는다. 같은 사각형(배경 도면 블록의 테두리 등)이 조금씩 어긋나 여러 번 겹쳐 놓인 묶음은
     # 표제란 라벨(도면명/DRAWING TITLE)을 품은 것만 남기고, 라벨이 하나도 없는 3개 이상 묶음은 도곽이 아니라고 본다.
     if len(keep) >= 3:
@@ -529,7 +591,7 @@ def _xref_form_frames(sheet, det, frames, th):
       0) sheet.rects 앞부분이 native_rects 와 좌표·순서까지 같다(아니면 보충하지 않음)
       1) 외부참조로 합쳐 들어온 닫힌 사각형이고 A판 비율·크기 조건을 만족
       2) 기준 자리: 본 도면 도곽과 제자리(모서리 0.5%)·같은 크기(폭·높이 각 0.5%)로 겹치는 외부참조 사각형이 있다
-      3) 후보는 기준 자리 사각형과 폭·높이가 각 0.5% 안에서 같다
+      3) 후보는 기준 자리 사각형과 폭·높이가 각 0.5% 안에서 같다(v70: 출처를 알면 같은 양식이 다른 축척으로 놓인 것도)
       4) 출처를 알면(sheet.rect_src): 후보가 기준 자리와 같은 외부참조 이름이고, 후보 안의 표제란 라벨이 후보와 같은 삽입에서 왔다
          출처를 모르면 같은 크기 + 아무 외부참조 표제란 라벨 (방법 글에 '양식 출처 미확인')
       5) 이미 잡은 도곽·더하는 도곽과 20% 넘게 겹치지 않는다
@@ -596,8 +658,15 @@ def _xref_form_frames(sheet, det, frames, th):
         lab_ok = own_label(q, s)
         src_ok = (s is not None and s[0] in names) if known else True
         why = []
+        scaled = False
         if not (dw <= 0.005 and dh <= 0.005):
-            why.append("크기 다름")
+            # v70: 같은 양식 파일이 다른 축척으로 놓인 도곽(가로·세로가 같은 배율). 출처를 알 때만
+            if FORM_ANY_SCALE and known and s is not None and s[0] in names:
+                w_, h_ = q[2] - q[0], q[3] - q[1]
+                scaled = any(abs(w_ / (a[2] - a[0]) / (h_ / (a[3] - a[1])) - 1) <= 0.005 and 0.1 <= w_ / (a[2] - a[0]) <= 10
+                             for a, s_ in anchors if s_ and s_[0] == s[0])
+            if not scaled:
+                why.append("크기 다름")
         if not src_ok:
             why.append("다른 외부참조")
         if ov > 0.2:
@@ -613,6 +682,7 @@ def _xref_form_frames(sheet, det, frames, th):
     return add, known, log
 
 
+FORM_ANY_SCALE = False           # v70 같은 양식 외부참조가 다른 축척으로 놓인 자리도 도곽으로 더함 (rules.json '도면장'.'양식다른축척도곽')
 XREF_FORM_ONLY = True            # v38 본 도면에서 도곽을 하나도 못 잡은 파일에서 양식 외부참조 테두리로 도곽 잡기 (전후 대조용 스위치)
 
 
@@ -722,6 +792,142 @@ def _xref_form_only_frames(sheet, det, frames, th):
     return add, names, log, True
 
 
+def _separate_floor_titles(sheet, border, inside):
+    """여러 장에 저마다 층 제목이 있고 바깥 표제란에는 도면명이 없으면 본 도면의 장을 유지한다."""
+    if len(inside) < 2:
+        return False
+    groups = [[] for _ in inside]
+    outside = []
+    for t in sheet.texts_in(*border):
+        if not (TITLE_KW.search(t.text) or TITLE_LABEL.search(t.text)):
+            continue
+        for r, group in zip(inside, groups):
+            if r[0] <= t.cx <= r[2] and r[1] <= t.cy <= r[3]:
+                group.append(t)
+                break
+        else:
+            outside.append(t)
+    sub = Sheet(source=sheet.source, index=0, width=sheet.width, height=sheet.height, texts=outside)
+    if TITLE_KW.search(_title_from_label(sub)):
+        return False
+    floors = set()
+    for bounds, texts in zip(inside, groups):
+        sub.bounds, sub.texts = bounds, texts
+        fl = tuple(floors_from_title(_guess_title_kw(sub)))
+        if fl:
+            floors.add(fl)
+    return len(floors) > 1
+
+
+_SCHED_ROW_NAMES = {"형태", "형태및치수", "명칭", "부속철물", "규격", "위치", "프레임", "유리", "부호", "수량"}
+
+
+def _lone_plan_detail(sheet, border, box):
+    """네모 하나가 그 자체로 '…평면 상세도' 이고 네모 밖에 '…단면 상세도' 가 따로 있는 상세 모음 장.
+    합치면 평면 상세의 제목이 표제란 이름('주출입구 상세도')에 묻혀 금속 표시를 보던 평면이 사라진다 → 앞 버전대로 둔다."""
+    name = [(t, re.sub(r"\s", "", t.text or "")) for t in sheet.texts_in(*border) if len(t.text or "") <= 40]
+    inside = [s for t, s in name if box[0] <= t.cx <= box[2] and box[1] <= t.cy <= box[3]]
+    outside = [s for t, s in name if not (box[0] <= t.cx <= box[2] and box[1] <= t.cy <= box[3])]
+    rows_ = [{s for s in side if s in _SCHED_ROW_NAMES} for side in (inside, outside)]
+    # v67 (x_m): '부호·규격', '위치·수량' 은 상세도에도 흔하다 → 일람표에만 쓰는 행 이름이 하나는 있어야 한다
+    if any(len(r_) >= 2 and r_ & {"형태", "형태및치수", "명칭", "부속철물", "프레임"} for r_ in rows_):
+        return False      # 네모 안이나 밖에 일람표의 행 이름이 있으면 이 예외를 쓰지 않는다(표가 도곽 밖으로 떨어지지 않게)
+    return any(re.search(r"평면상세도$", s) for s in inside) and any(re.search(r"단면상세도$", s) for s in outside)
+
+
+def _form_over_boxes(sheet, det, frames, th):
+    """v67 (a1): 본 도면 선으로 잡은 '도곽'이 사실은 양식 외부참조 테두리 안의 그림 둘레 네모일 때 그 양식 테두리를 도곽으로 쓴다.
+    (W현장 창호안내도: 한 장에 층 그림 네 개가 저마다 네모 안에 있고 표제란·테두리는 외부참조 X-FORM)
+    양식 테두리 = 표제란 라벨이 그 삽입 자신에서 나온 외부참조 삽입의 A판 사각형 가운데 그 라벨을 품은 가장 큰 것(_xref_form_only_frames 와 같은 뜻).
+    바꾸는 조건(모두): 테두리 안에 완전히 든 본 도면 도곽이 있고 · 그 도곽들 어디에도 표제란 라벨(본 도면·외부참조 모두)이 없고 ·
+    하나하나가 테두리 면적의 절반 이하이고 · 테두리가 다른 도곽과 걸치지 않고 · 테두리 안에 본 도면 글자가 20개 이상.
+    안쪽 제목들이 서로 다른 층을 가리키고 바깥 표제란에서 도면명을 못 읽으면 합치지 않는다.
+    반환: (새 도곽 목록, 바꾼 기록 [(테두리, 뺀 네모 수)])"""
+    rsrc = getattr(sheet, "rect_src", None)
+    if rsrc is None or len(rsrc) != len(sheet.rects) or not frames:
+        return frames, []
+
+    def ok(r):
+        w, h = r[2] - r[0], r[3] - r[1]
+        return w > 0 and h > 0 and 1.25 <= max(w, h) / min(w, h) <= 1.65 and min(w, h) >= th * 40
+    all_labs = [t for t in sheet.texts if TITLE_LABEL.search(t.text) and len(t.text) <= 40]
+    labs = {}
+    for t in all_labs:
+        s = getattr(t, "xref_src", None)
+        if s:
+            labs.setdefault(s, []).append(t)
+    borders = []
+    for s, ls in labs.items():
+        cands = [tuple(r) for r, q in zip(sheet.rects, rsrc) if q == s and ok(r)
+                 and any(r[0] <= t.cx <= r[2] and r[1] <= t.cy <= r[3] for t in ls)]
+        if cands:
+            borders.append(max(cands, key=_area))
+    out, done = [tuple(f) for f in frames], []
+    for B in sorted(set(borders), key=lambda r: (_area(r), r[1], r[0])):     # 겹겹이면 안쪽(작은) 양식 테두리부터
+        inside = [f for f in out if f != B and _contains(B, f, th * 0.1)]
+        if not inside or any(f == B for f in out):
+            continue
+        if any(_area(f) > PICTURE_BOX_MAX * _area(B) for f in inside):
+            continue
+        if any(f[0] <= t.cx <= f[2] and f[1] <= t.cy <= f[3] for f in inside for t in all_labs):
+            continue
+        if any(f not in inside and (_covered_by(f, B) > 0.02 or _covered_by(B, f) > 0.02) for f in out):
+            continue
+        if _text_count(det, B) < 20:
+            continue
+        if _separate_floor_titles(sheet, B, inside):
+            continue
+        if len(inside) == 1 and _lone_plan_detail(sheet, B, inside[0]):
+            continue
+        out = [f for f in out if f not in inside] + [B]
+        done.append((B, len(inside)))
+    if not done:
+        return frames, []
+    return sorted(out, key=_frame_sort_key(th)), done
+
+
+EDGE_TOL_DEFAULT = 1e-6    # v67 (a): 도곽 폭의 백만분의 일 이하로 벗어난 일람표 바깥 괘선(edge_parse 가 판독이 같을 때만 받음)
+EDGE_TOL_REL = EDGE_TOL_DEFAULT  # 도면장.도곽경계여유 기본 켬. 끄면 0 (v66)
+
+
+def _edge_segs(seg, sk, r, e):
+    """도곽 r 안의 선(왼쪽 끝 순으로 정렬된 seg, 그 열쇠 sk). 테두리 바깥으로 e 이하 벗어난 선까지 받는다."""
+    lo, hi = bisect_left(sk, r[0] - e), bisect_right(sk, r[2] + e)
+    return [s for s in seg[lo:hi] if max(s[0], s[2]) <= r[2] + e and
+            r[1] - e <= min(s[1], s[3]) and max(s[1], s[3]) <= r[3] + e]
+
+
+def edge_parse(f, parse, log=print):
+    """일람표 장 f 를 읽는다. 테두리에 걸친 선(edge_segs)이 있으면 넣은 것과 안 넣은 것을 사본으로 읽어 보고,
+    부호·폭·높이·개수·사양 글·위치·프레임·양식·조각·띠·유리·철물이 모두 같을 때만 그 선을 받는다. 하나라도 다르면 앞 버전의 선으로 읽는다.
+    칸 상자(region·tag_box)가 달라진 것은 받되 몇 부호인지 적는다."""
+    more, f.edge_segs = getattr(f, "edge_segs", None), None
+    if more:
+        try:
+            a, b = copy.copy(f), copy.copy(f)
+            for s_ in (a, b):      # 읽는 쪽이 목록을 고쳐도 원본과 서로에게 번지지 않게
+                for k, v in list(vars(s_).items()):
+                    if isinstance(v, list):
+                        setattr(s_, k, list(v))
+            b.segments = list(more)
+            fields = ("spec_text", "location", "frame", "layout", "stepped", "vbands", "glass", "hardware")
+            key = lambda got: sorted(repr((it.code, it.width, it.height, it.qty) + tuple(getattr(it, k, None) for k in fields))
+                                     for it in got)
+            num = lambda v: v and [q if q is None else float(q) for q in v]      # 값만 견준다(같은 값이 다른 숫자 꼴로 담긴 것은 바뀐 것이 아니다)
+            box = lambda got: {it.code: (num(getattr(it, "region", None)), num(getattr(it, "tag_box", None))) for it in got}
+            ga = parse(a)
+            ka, ba = key(ga), box(ga)
+            gb = parse(b) if ka else []
+            if ka and ka == key(gb):
+                f.segments = more
+                n = sum(1 for c, v in box(gb).items() if ba.get(c) != v)
+                if n:
+                    log(f"  도곽 테두리에 걸친 선을 넣어 읽음({getattr(f, 'title', '')}): 판독 값은 같고 칸 상자가 바뀐 부호 {n}개")
+        except Exception:
+            pass
+    return parse(f)
+
+
 class FrameList(list):
     """도곽 목록 (+ method: 도곽을 어떻게 나눴는지)"""
     method = ""
@@ -740,6 +946,31 @@ def split_frames(sheet):
         det.dims = getattr(sheet, "dims", [])
     frames = find_frames(det)
     sheet.frame_method = getattr(det, "frame_method", "") if det is not sheet else getattr(sheet, "frame_method", "")
+    n_pb = len(getattr(det, "_picture_boxes", ()) or ())
+    if PICTURE_BOX_FIX and det is not sheet and frames:
+        # v67 (a1): 양식 외부참조 테두리 안의 그림 둘레 네모를 도곽으로 잡았으면 양식 테두리로 바꾼다
+        try:
+            hs_ = sorted(t.size for t in det.texts if t.size > 0)
+            frames, done_ = _form_over_boxes(sheet, det, frames, hs_[len(hs_) // 2] if hs_ else 1)
+            if done_:
+                n_pb += sum(n for _, n in done_)
+                sheet.form_over_boxes = done_
+        except Exception as ex:
+            sheet.frame_method = (sheet.frame_method + " / " if sheet.frame_method else "") + f"그림 둘레 네모 확인 실패(앞 버전대로 둠): {type(ex).__name__}"
+    # v68 b1: 양식 테두리 안의 일람표 칸 네모는 도곽이 아니다(takeoff/form_grid.py)
+    if FORM_GRID and det is not sheet and frames:
+        try:
+            from . import form_grid
+            hs_ = sorted(t.size for t in det.texts if t.size > 0)
+            frames, cut_, got_ = form_grid.apply(sheet, det, frames, hs_[len(hs_) // 2] if hs_ else 1)
+            if got_:
+                sheet.frame_method = (sheet.frame_method + " / " if sheet.frame_method else "") + \
+                    f"일람표 칸 네모 {cut_}개는 도곽이 아니라고 보고 양식 테두리 {got_}장을 도곽으로 씀"
+        except Exception as ex:
+            sheet.frame_method = (sheet.frame_method + " / " if sheet.frame_method else "") + f"일람표 칸 네모 확인 실패(앞 버전대로 둠): {type(ex).__name__}"
+    if n_pb:
+        sheet.frame_method = (sheet.frame_method + " / " if sheet.frame_method else "") + \
+            f"그림 둘레 네모 {n_pb}개는 도곽이 아니라고 보고 표제란이 딸린 바깥 테두리를 도곽으로 씀"
     # v37: 본 도면 도곽이 2장 이상이고, 같은 크기의 양식 외부참조가 다른 자리에도 놓여 있으면 그 자리도 도곽으로 더한다(_xref_form_frames).
     # 1장일 때는 아래의 제목 글자 추정이 먼저 돌도록 손대지 않는다.
     if XREF_FORM_FRAMES and det is not sheet and len(frames) >= 2:
@@ -768,6 +999,15 @@ def split_frames(sheet):
             if len(alt) > len(frames):
                 frames = alt
                 sheet.frame_method = "도곽 선·표제란이 없어(외부참조?) 도면명 글자 간격으로 도곽 추정"
+                from . import frames_v70
+                if frames_v70.GAP_FRAMES:
+                    try:
+                        gap_ = frames_v70.gap_frames(det, frames, TITLE_KW)
+                        if gap_:
+                            sheet.frame_method += f" / 추정한 도곽이 장 사이 빈틈을 가로질러, 빈틈으로 나눠 {len(gap_)}장으로 잡음"
+                            frames = gap_
+                    except Exception as ex:
+                        sheet.frame_method += f" / 빈틈 도곽 확인 실패(앞 버전대로 둠): {type(ex).__name__}"
     # v38: 그래도 도곽이 0장이면, 표제란 라벨을 가진 양식 외부참조 삽입의 테두리로 도곽을 잡는다(_xref_form_only_frames).
     # 1장 이상 잡힌 파일은 건드리지 않는다.
     if XREF_FORM_ONLY and det is not sheet and not frames:
@@ -785,6 +1025,27 @@ def split_frames(sheet):
                 sheet.xref_form_only_frames = [tuple(r) for r in add_]
         except Exception as ex:
             sheet.frame_method = (sheet.frame_method + " / " if sheet.frame_method else "") +                 f"양식 외부참조 도곽 찾기 실패(확인 필요): {type(ex).__name__}"
+    # v70: 번호만 다른 도면명의 형제 도곽(takeoff/frames_v70.py)
+    from . import frames_v70
+    if frames_v70.SIBLING and len(frames) >= 2:
+        try:
+            sib_ = frames_v70.sibling_frames(det, frames, TITLE_KW)
+            if sib_:
+                hs_ = sorted(t.size for t in det.texts if t.size > 0)
+                sheet.frame_method = (sheet.frame_method + " / " if sheet.frame_method else "") + f"번호만 다른 도면명의 형제 도곽을 맞춤({len(frames)} → {len(sib_)}장)"
+                frames = sorted(sib_, key=_frame_sort_key(hs_[len(hs_) // 2] if hs_ else 1))
+        except Exception as ex:
+            sheet.frame_method = (sheet.frame_method + " / " if sheet.frame_method else "") + f"형제 도곽 확인 실패(앞 버전대로 둠): {type(ex).__name__}"
+    if frames_v70.TITLE_BLOCK:               # v70: 테두리 없이 표만 있고 번호 붙은 도면명이 도곽 밖에 남은 파일
+        try:
+            blk_ = frames_v70.title_blocks(det, frames)
+            if blk_:
+                sheet.title_block_frames = det.title_block_frames
+                hs_ = sorted(t.size for t in det.texts if t.size > 0)
+                sheet.frame_method = (sheet.frame_method + " / " if sheet.frame_method else "") + f"테두리가 없어 번호 붙은 도면명 옆의 표를 도곽으로 잡음({len(frames)} → {len(blk_)}장)"
+                frames = sorted(blk_, key=_frame_sort_key(hs_[len(hs_) // 2] if hs_ else 1))
+        except Exception as ex:
+            sheet.frame_method = (sheet.frame_method + " / " if sheet.frame_method else "") + f"도면명 옆 표 확인 실패(앞 버전대로 둠): {type(ex).__name__}"
     xs = sorted(range(len(sheet.texts)), key=lambda i: sheet.texts[i].cx)
     xk = [sheet.texts[i].cx for i in xs]
     seg = sorted(sheet.segments, key=lambda s: min(s[0], s[2]))
@@ -804,9 +1065,13 @@ def split_frames(sheet):
         lo, hi = bisect_left(sk, r[0]), bisect_right(sk, r[2])
         segs = [s for s in seg[lo:hi] if max(s[0], s[2]) <= r[2] and
                 r[1] <= min(s[1], s[3]) and max(s[1], s[3]) <= r[3]]
+        more = _edge_segs(seg, sk, r, EDGE_TOL_REL * (r[2] - r[0])) if EDGE_TOL_REL else segs      # v67 (a): 테두리 위에 놓여 소수점 오차로 빠진 선까지
         sub = Sheet(source=sheet.source, index=n, width=r[2] - r[0], height=r[3] - r[1],
                     texts=texts, segments=segs)
         sub.bounds = r
+        sub.edge_segs = more if len(more) > len(segs) else None      # 바로 쓰지 않는다: 일람표를 읽을 때 edge_parse 가 판독이 같은지 보고 정한다
+        sub.circles = getattr(sheet, "circles", ())
+        sub.arcs = [q for q in getattr(sheet, "arcs", None) or () if r[0] <= q[0] <= r[2] and r[1] <= q[1] <= r[3]]
         sub.rects = [q for q in getattr(sheet, "rects", []) if _contains(r, q)]
         sub.dims = [d for d in getattr(sheet, "dims", []) if r[0] <= d["tx"] <= r[2] and r[1] <= d["ty"] <= r[3]]
         sub.clips = [c for c in getattr(sheet, "clips", []) if r[0] <= (c["screen"][0] + c["screen"][2]) / 2 <= r[2]
@@ -844,6 +1109,16 @@ def split_frames(sheet):
                 sub.title_symbol_text = sub.title
                 sub.title = nt
                 sub.title_outside = True
+    # v70: 글자를 띄어 적은 도면명('창 호 일 람 표') — 제목을 못 정한 도곽만(takeoff/frames_v70.py)
+    from . import frames_v70
+    if frames_v70.SPACED_TITLE:
+        for sub in out:
+            if not sub.title:
+                try:
+                    sub.title = frames_v70.spaced_title(sub, TITLE_KW)
+                except Exception as ex:
+                    sheet.frame_method = (sheet.frame_method + " / " if sheet.frame_method else "") + f"띄어 쓴 제목 확인 실패(앞 버전대로 둠): {type(ex).__name__}"
+                    break
     out = FrameList(out)
     out.method = getattr(sheet, "frame_method", "")
     return out
@@ -857,15 +1132,24 @@ EXCLUDE_PLAN = re.compile(r"(구조|배관|전등|전기|설비|배치도|단열
 
 
 def classify(sub, tag_types=None):
+    if getattr(sub, "detail_grid", False) and (getattr(sub, "sched_rules", None) or {}).get("상세도규격괘선", False):
+        return "schedule"
     t = re.sub(r"\s", "", sub.title)
     labels = sum(1 for x in sub.texts if SCHED_LABELS.match(x.text.strip()))
     n_shape = sum(1 for x in sub.texts if re.sub(r"\s", "", x.text) in ("형태", "형태및치수"))
+    if not t and n_shape and (getattr(sub, "sched_rules", None) or {}).get("내용일람표"):      # v70: 제목 없는 장은 행 이름을 띄어 적거나('부 속 철 물') '후레임' 이라 적어도 행 이름으로 센다
+        kinds = {w for x in sub.texts for w in [re.sub(r"\s", "", x.text).replace("후레임", "프레임")] if SCHED_LABELS.match(w)}
+        labels = max(labels, len(kinds))      # 이렇게 더 세는 것은 종류 수로만(단면 지시선 '후레임' 여러 개를 행 이름 여럿으로 보지 않는다)
     if ("일람표" in t and ("창호" in t or re.search(r"^(문|창|도어|DOOR|WINDOW|셔터|샷시|그릴|갤러리)|문\(DOOR\)|창\(WINDOW\)", t, re.I))
             and not re.search(r"하드웨어|철물|HARDWARE|유리|마감|재료", t, re.I)) or ("일람표" not in t and "평면" not in t and "단면" not in t and
                                           ((labels >= 6 and n_shape >= 2) or (not t and labels >= 4 and n_shape >= 1))):
         return "schedule"
     if re.search(r"창호도|부호도", t) and "평면" not in t and not floors_from_title(t) and labels >= 3:
         return "schedule"          # '창호도-1'/'창호 부호도-2'(표제란 오기) : 층 이름 없이 일람표 행 라벨(명칭·위치·부속철물…)이 있으면 창호 일람표
+    if "창호" in t and "상세도" in t and "평면" not in t and labels >= 4 and (getattr(sub, "sched_rules", None) or {}).get("상세도제목창호도") \
+            and not floors_from_title(t) and not re.search(r"안내도|배치도|키플랜|KEY", t, re.I) \
+            and {"형태", "명칭", "부속철물"} <= {re.sub(r"\s", "", x.text or "") for x in sub.texts}:
+        return "schedule"          # v67 x: 장 안의 작은 상세도 이름을 도면명으로 잡은 창호도(U현장 '창 호 도 - 6' → '시스템창호 상세도'). 표의 행 이름이 다 있다
     if "창호" in t and re.search(r"평면|창호도|부호도|안내도|배치도|키플랜|KEY", t, re.I):
         return "tagplan"           # 창호평면도 / 창호 안내도(층별 키플랜) : 부호 태그가 찍힌 평면
     if "평면도" in t and not EXCLUDE_PLAN.search(t):
@@ -906,6 +1190,28 @@ def _gap_cut(segments, lo, hi, y0, y1, n=400):
     return lo + best[1] * step if best[1] is not None else None
 
 
+SIDE_TITLES = False       # v70: rules.json '도면장'.'높이다른소제목'(sheets67.configure 가 켠다)
+
+
+def _side_by_side(sheet, subs, rows, h, y0):
+    """소제목 줄 rows(위→아래) 가운데, 줄 사이로 가로로 자르면 그림이 잘리는데 소제목들 사이에는 선이 없는 세로 틈이 있는 이웃 두 줄을 한 줄로 본다
+    (옆으로 나란한 두 평면도의 제목 높이만 다른 장). 돌려주는 값: 줄 묶음 [[줄, …], …]"""
+    groups = [[r] for r in rows]
+    n = 0
+    while n + 1 < len(groups):
+        a, b = groups[n], groups[n + 1]
+        cut, low = a[-1] + h * 1.5, b[-1] + h * 1.5
+        top = groups[n - 1][-1] + h * 1.5 if n else y0
+        ts = sorted([t for t in subs if any(abs(t.cy - r) <= h * 4 for r in a + b)], key=lambda t: t.cx)
+        # 아랫줄 제목 밑까지 뻗는 선(테두리·표제란)은 그림이 아니다
+        crossed = sum(1 for s in sheet.segments if min(s[1], s[3]) < cut - h * 1.5 and cut + h * 1.5 < max(s[1], s[3]) <= low and min(s[1], s[3]) >= top)
+        if crossed >= 4 and all(q.cx - p.cx > h * 8 and _gap_cut(sheet.segments, p.cx, q.cx, top, low) is not None for p, q in zip(ts, ts[1:])):
+            groups[n:n + 2] = [a + b]
+        else:
+            n += 1
+    return groups
+
+
 def split_by_subtitles(sheet, want):
     """한 도곽 안에 여러 도면(예: 층별 창호평면도 4개)이 있을 때 소제목으로 나눈다.
     want(text) -> bool 로 소제목을 고르고, 소제목은 각 그림 '아래'에 있다고 본다.
@@ -929,10 +1235,11 @@ def split_by_subtitles(sheet, want):
                 out.append([v])
         return [sum(c) / len(c) for c in out]
     rows = cluster([t.cy for t in subs], h * 4)
-    ycut = [y0] + [r + h * 1.5 for r in rows]                # 소제목 바로 아래까지가 그 그림
+    sets = _side_by_side(sheet, subs, rows, h, y0) if SIDE_TITLES else [[r] for r in rows]
+    ycut = [y0] + [r[-1] + h * 1.5 for r in sets]            # 소제목 바로 아래까지가 그 그림
     out = []
-    for ri, ry in enumerate(rows):
-        ts = sorted([t for t in subs if abs(t.cy - ry) <= h * 4], key=lambda t: t.cx)
+    for ri, rys in enumerate(sets):
+        ts = sorted([t for t in subs if any(abs(t.cy - ry) <= h * 4 for ry in rys)], key=lambda t: t.cx)
         by0, by1 = ycut[ri], ycut[ri + 1]
         xcut = [x0]
         for a, b in zip(ts, ts[1:]):
@@ -946,6 +1253,10 @@ def split_by_subtitles(sheet, want):
                         segments=[s for s in sheet.segments if bx0 <= min(s[0], s[2]) and max(s[0], s[2]) <= bx1
                                   and by0 <= min(s[1], s[3]) and max(s[1], s[3]) <= by1])
             sub.bounds = (bx0, by0, bx1, by1)
+            sub.tag_rules = getattr(sheet, "tag_rules", {})
+            sub.circles = getattr(sheet, "circles", ())
+            sub.arcs = getattr(sheet, "arcs", ())
+            sub.rects = getattr(sheet, "rects", ())
             sub.layered = []
             for q in getattr(sheet, "layered", None) or []:
                 try:
